@@ -7,11 +7,11 @@
 # 4. set the following variables, SPARK_HOME, ANGEL_HOME, ANGEL_HDFS_HOME, ANGEL_VERSION
 
 
-export HADOOP_HOME=<HADOOP_HOME>
-export SPARK_HOME=<SPARK_HOME>
-export ANGEL_HDFS_HOME=<ANGEL_HDFS_HOME>
-export ANGEL_VERSION=3.3.0
-export PYTORCH_ON_ANGEL_VERSION=0.4.0
+export HADOOP_HOME="${HADOOP_HOME:?Set HADOOP_HOME before sourcing this script}"
+export SPARK_HOME="${SPARK_HOME:?Set SPARK_HOME before sourcing this script}"
+export ANGEL_HDFS_HOME="${ANGEL_HDFS_HOME:?Set ANGEL_HDFS_HOME before sourcing this script}"
+export ANGEL_VERSION="${ANGEL_VERSION:-3.4.0}"
+export PYTORCH_ON_ANGEL_VERSION="${PYTORCH_ON_ANGEL_VERSION:-0.5.0}"
 
 scala_jar=scala-library-2.12.15.jar
 netty_jar=netty-buffer-4.1.74.Final.jar,netty-common-4.1.74.Final.jar,netty-transport-4.1.74.Final.jar,netty-resolver-4.1.74.Final.jar
