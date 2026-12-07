@@ -1,23 +1,3 @@
-/*
- * Tencent is pleased to support the open source community by making Angel
- * available.
- *
- * Copyright (C) 2017-2018 THL A29 Limited, a Tencent company. All rights
- * reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License"); you may not
- * use this file except in compliance with the License. You may obtain a copy of
- * the License at
- *
- * https://opensource.org/licenses/Apache-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
- * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
- * License for the specific language governing permissions and limitations under
- * the License.
- *
- */
 //
 // Created by leleyu on 2019-05-05.
 //
@@ -30,8 +10,12 @@
 #include <torch/torch.h>
 #include <torch/script.h>
 #include <jni.h>
+#ifdef LIBTORCH_VERSION_LATEST
+#include <torch/csrc/jit/runtime/graph_executor.h>
+#endif
 
 namespace angel {
+
 
 enum TorchModelType {
   BIAS_WEIGHT = 1,
@@ -106,7 +90,12 @@ class TorchModel {
   }
 
   c10::IValue forward(std::vector<torch::jit::IValue> inputs) {
-    return module_.get_method("forward_")(std::move(inputs));
+    // Route through exec_method so models whose forward_ takes a
+    // `mats: List[Tensor]` argument get the JIT graph-optimizer guard.
+    // Without it the profiling executor specialises on the first batch's
+    // shapes and a later batch with a different batch_size aborts the
+    // executor (c10::Error -> SIGABRT / code 134).
+    return exec_method("forward_", std::move(inputs));
   }
 
   c10::IValue serving_predict(std::vector<torch::jit::IValue> inputs) {
@@ -117,12 +106,35 @@ class TorchModel {
     return module_.get_method("predict_")(std::move(inputs));
   }
 
+#ifdef LIBTORCH_VERSION_LATEST
+  const c10::FunctionSchema& method_schema(const std::string& method) {
+    return module_.get_method(method).function().getSchema();
+  }
+#endif
+
   c10::IValue exec_method(const std::string &method, std::vector<torch::jit::IValue> inputs) {
+#ifdef LIBTORCH_VERSION_LATEST
+    // Every TorchScript forward_ in this project consumes dynamically shaped
+    // batches. The profiling executor specialises on the first batch's shapes
+    // and then aborts on a later batch with a different size (c10::Error ->
+    // SIGABRT / code 134). This was first observed for `mats: List[Tensor]`
+    // CTR schemas, but aggregation models such as SAGETwoSigmoid hit the same
+    // defect with plain Tensor arguments. Disable the graph optimizer for all
+    // forward_ calls; set ANGEL_TORCH_JIT_OPTIMIZER=1 to restore the default.
+    static const bool optimizer_enabled = []() {
+      const char *value = std::getenv("ANGEL_TORCH_JIT_OPTIMIZER");
+      return value != nullptr && std::string(value) == "1";
+    }();
+    if (!optimizer_enabled) {
+      torch::jit::GraphOptimizerEnabledGuard guard(false);
+      return module_.get_method(method)(std::move(inputs));
+    }
+#endif
     return module_.get_method(method)(std::move(inputs));
   }
 
   at::Tensor serving_forward(std::vector<torch::jit::IValue> inputs) {
-    return module_.get_method("forward")(std::move(inputs)).toTensor();
+    return exec_method("forward", std::move(inputs)).toTensor();
   }
 
   float backward(std::vector<torch::jit::IValue> inputs, at::Tensor targets) {
@@ -360,12 +372,16 @@ class TorchModel {
 
   void zero_grad();
 
+  void clip_gradients(float max_norm = 1.0f);
+
   void set_parameter(const std::string& key, const torch::jit::IValue& value);
 
   void save_module(std::vector<torch::jit::IValue> parameters,
                    angel::TorchModelType type);
 
   void save(const std::string& path);
+
+  std::vector<int> get_parameters_index_by_name(const std::string& name);
 
   private:
 #ifndef LIBTORCH_VERSION_LATEST
@@ -376,4 +392,5 @@ class TorchModel {
 };
 } // namespace angel
 
-#endif // PYTORCH_TORCH_MODEL_H
+
+#endif //PYTORCH_TORCH_MODEL_H

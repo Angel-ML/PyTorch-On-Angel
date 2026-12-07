@@ -50,28 +50,27 @@ class HAggregatorPartition(index: Int,
                    hasUseWeightedAggregate: Boolean,
                    aggregator_in_scala: Boolean): Iterator[(Long, String)] = {
 
-    val (new_keys, new_indptr, new_neighbors, new_types, new_weights) = filterNeighborsByMetapath(hasUseWeightedAggregate, cur_metapath)
-    println("new_keys length", new_keys.length, "new_weight length", new_weights.length)
-    val batchIterator = new_keys.indices.sliding(batchSize, batchSize)
-    val weights = model.readWeights()
     TorchModel.setPath(torchModelPath)
     val torch = TorchModel.get()
 
-    val keyIterator = new Iterator[Array[(Long, String)]] with Serializable {
-      override def hasNext: Boolean = {
-        if (!batchIterator.hasNext) TorchModel.put(torch)
-        batchIterator.hasNext
+    GraphUnsafeBatch.inferenceIterator(model)(TorchModel.put(torch)) {
+      val (new_keys, new_indptr, new_neighbors, new_types, new_weights) = filterNeighborsByMetapath(hasUseWeightedAggregate, cur_metapath)
+      println("new_keys length", new_keys.length, "new_weight length", new_weights.length)
+      val batchIterator = new_keys.indices.sliding(batchSize, batchSize)
+      val weights = if (GraphUnsafeBatch.enabled && !aggregator_in_scala) null else model.readWeights()
+      val keyIterator = new Iterator[Array[(Long, String)]] with Serializable {
+        override def hasNext: Boolean = batchIterator.hasNext
+
+        override def next: Array[(Long, String)] = {
+          val batch = batchIterator.next().toArray
+          val output = genEmbeddingBatch(batch, model, featureDim,
+            numSample, weights, torch, fieldNum, fieldMultiHot, hasUseWeightedAggregate, aggregator_in_scala, new_keys, new_indptr, new_neighbors, new_types, new_weights)
+          output.toArray
+        }
       }
 
-      override def next: Array[(Long, String)] = {
-        val batch = batchIterator.next().toArray
-        val output = genEmbeddingBatch(batch, model, featureDim,
-          numSample, weights, torch, fieldNum, fieldMultiHot, hasUseWeightedAggregate, aggregator_in_scala, new_keys, new_indptr, new_neighbors, new_types, new_weights)
-        output.toArray
-      }
+      keyIterator.flatMap(f => f.iterator)
     }
-
-    keyIterator.flatMap(f => f.iterator)
   }
 
   def genEmbeddingBatch(batchIdx: Array[Int],
@@ -91,6 +90,17 @@ class HAggregatorPartition(index: Int,
                         edgeWeights: Array[Float]): Iterator[(Long, String)] = {
 
     val batchIds = batchIdx.map(idx => keys(idx))
+    if (GraphUnsafeBatch.enabled && !aggregator_in_scala) {
+      val output = GraphUnsafeBatch.exec(model, torch, "embedding_", fieldNum > 0) {
+        makeParams(batchIdx, numSample, featureDim, model, false, hasUseWeightedAggregate,
+          fieldNum, fieldMultiHot, keys, indptr, neighbors, types, edgeWeights)._1
+      }.asInstanceOf[Array[Float]]
+      assert(output.length % batchIdx.length == 0)
+      val outputDim = output.length / batchIdx.length
+      return output.sliding(outputDim, outputDim).zip(batchIds.iterator).map {
+        case (h, key) => (key, h.mkString(","))
+      }
+    }
     val (params, firstWeights) = makeParams(batchIdx, numSample, featureDim, model, false, hasUseWeightedAggregate, fieldNum, fieldMultiHot, keys, indptr, neighbors, types, edgeWeights)
     params.put("weights", weights)
 

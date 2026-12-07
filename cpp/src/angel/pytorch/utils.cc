@@ -1,23 +1,3 @@
-/*
- * Tencent is pleased to support the open source community by making Angel
- * available.
- *
- * Copyright (C) 2017-2018 THL A29 Limited, a Tencent company. All rights
- * reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License"); you may not
- * use this file except in compliance with the License. You may obtain a copy of
- * the License at
- *
- * https://opensource.org/licenses/Apache-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
- * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
- * License for the specific language governing permissions and limitations under
- * the License.
- *
- */
 //
 // Created by leleyu on 2019-05-17.
 //
@@ -216,8 +196,9 @@ void add_input(JNIEnv* env,
     jarray feat = (jfloatArray)env->GetObjectArrayElement(feature_array, i);
     int feature_dim = p_fidims[i];
     int feat_num = 0;
+    int feat_array_len = env->GetArrayLength(feat);
     if (feature_dim > 0) {
-      feat_num = env->GetArrayLength(feat) / feature_dim;
+      feat_num = feat_array_len / feature_dim;
     }
 
     void* f_data = env->GetPrimitiveArrayCritical(feat, &is_copy);
@@ -225,7 +206,9 @@ void add_input(JNIEnv* env,
 
     if (sparse) {
       int embedding_dim = p_eidims[i];
-      int feat_num = env->GetArrayLength(feat) / embedding_dim;
+      int feat_num = feat_array_len / embedding_dim;
+      //std::cout << "feat array len " << feat_array_len << ", feature dim "
+      //  << feature_dim << ", embedding_dim" << embedding_dim << ", feat_num" << feat_num << std::endl;
       auto tensor = torch::from_blob(f_fdata, {feat_num, embedding_dim}, TORCH_OPTION_FLOAT_GRAD);
       tensors.push_back(tensor);
     } else {
@@ -238,6 +221,66 @@ void add_input(JNIEnv* env,
   ptrs->push_back(std::make_pair(feat_key, p_feat_array));
   env->ReleasePrimitiveArrayCritical(f_dims, p_fdims, 0);
   env->ReleasePrimitiveArrayCritical(e_dims, p_edims, 0);
+}
+
+void add_input_v2(JNIEnv* env,
+               std::vector<torch::jit::IValue>* inputs,
+               std::vector<std::pair<std::string, void*>> *ptrs,
+               jobject params,
+               jboolean sparse,
+               const std::string& feat_key,
+               const std::string& feat_len_key,
+               const std::string& feat_dim_key,
+               const std::string& embed_dim_key) {
+  auto feature_array = (jobjectArray) angel::jni_map_get(env, params, feat_key);
+  auto f_dims = (jarray) jni_map_get(env, params, feat_dim_key);
+  auto e_dims = (jarray) jni_map_get(env, params, embed_dim_key);
+  auto f_lens = (jarray) jni_map_get(env, params, feat_len_key);
+
+  jboolean is_copy;
+  void* p_feat_array = env->GetPrimitiveArrayCritical(feature_array, &is_copy);
+  void* p_fdims = env->GetPrimitiveArrayCritical(f_dims, &is_copy);
+  auto* p_fidims = reinterpret_cast<int*>(p_fdims);
+  void* p_edims = env->GetPrimitiveArrayCritical(e_dims, &is_copy);
+  auto* p_eidims = reinterpret_cast<int*>(p_edims);
+  int feature_size = env->GetArrayLength(f_dims);
+  void *p_void_feat_len = env->GetPrimitiveArrayCritical(f_lens, &is_copy);
+  auto* p_feat_lens = reinterpret_cast<int*>(p_void_feat_len);
+
+  std::vector<at::Tensor> tensors;
+  for(int i = 0; i < feature_size; i++) {
+    jarray feat = (jfloatArray)env->GetObjectArrayElement(feature_array, i);
+    int arrayLen = p_feat_lens[i];
+
+    void* f_data = env->GetPrimitiveArrayCritical(feat, &is_copy);
+    auto* f_fdata = reinterpret_cast<float*>(f_data);
+    // Get size from last element
+
+    int feature_dim = p_fidims[i];
+    int feat_num = 0;
+    if (feature_dim > 0) {
+      feat_num = arrayLen / feature_dim;
+    }
+
+    if (sparse) {
+      int embedding_dim = p_eidims[i];
+      int bufferLen = env->GetArrayLength(feat);
+      int feat_num = arrayLen / embedding_dim;
+      //std::cout << "buffer len = " << bufferLen << ", array len = " << arrayLen << " feat_num = " << feat_num
+      //  << ", feature dim " << feature_dim << ", embedding_dim" << embedding_dim << std::endl;
+      auto tensor = torch::from_blob(f_fdata, {feat_num, embedding_dim}, TORCH_OPTION_FLOAT_GRAD);
+      tensors.push_back(tensor);
+    } else {
+      auto tensor = torch::from_blob(f_fdata, {feat_num, feature_dim}, TORCH_OPTION_FLOAT);
+      tensors.push_back(tensor);
+    }
+    env->ReleasePrimitiveArrayCritical(feat, f_data, 0);
+  }
+  inputs->emplace_back(tensors);
+  ptrs->push_back(std::make_pair(feat_key, p_feat_array));
+  env->ReleasePrimitiveArrayCritical(f_dims, p_fdims, 0);
+  env->ReleasePrimitiveArrayCritical(e_dims, p_edims, 0);
+  env->ReleasePrimitiveArrayCritical(f_lens, p_void_feat_len, 0);
 }
 
 void add_input(JNIEnv* env,
@@ -266,6 +309,52 @@ void add_input(JNIEnv* env,
   }
   inputs->emplace_back(tensors);
   ptrs->push_back(std::make_pair(key, p_ids));
+}
+
+void add_input_v2(JNIEnv* env,
+               std::vector<torch::jit::IValue>* inputs,
+               std::vector<std::pair<std::string, void*>> *ptrs,
+               jobject jparams,
+               const torch::TensorOptions& option,
+               const std::string& key,
+               const std::string& data_len_key,
+               int input_size,
+               int batch_size) {
+  auto data_array = (jobjectArray) angel::jni_map_get(env, jparams, key);
+  jboolean is_copy;
+  void* p_ids = env->GetPrimitiveArrayCritical(data_array, &is_copy);
+
+  auto data_lens = (jarray) jni_map_get(env, jparams, data_len_key);
+  void *p_void_data_len = env->GetPrimitiveArrayCritical(data_lens, &is_copy);
+  auto* p_data_lens = reinterpret_cast<int*>(p_void_data_len);
+
+  std::vector<at::Tensor> tensors;
+  for(int i = 0; i < batch_size; i++) {
+    int data_len = p_data_lens[i];
+    //if (data_len == 0) {
+    //  continue;
+    //}
+    auto ids = (jintArray)env->GetObjectArrayElement(data_array, i);
+    int data_array_len = env->GetArrayLength(ids);
+    int ids_num = data_len / input_size;
+
+    //std::cout << "data key " << key << ", data len key " << data_len_key << ", index " << i
+    //  << ", data len " << data_len << ", data array len " << data_array_len
+    //  << ", input size " << input_size << ", ids num" << ids_num << std::endl;
+
+    void* c_ptr = env->GetPrimitiveArrayCritical(ids, &is_copy);
+    auto* id_ptr = reinterpret_cast<int*>(c_ptr);
+    //int* copy_data = new int[data_len];
+    //memcpy(copy_data, id_ptr, data_len * sizeof(int));
+    //std::cout << "Copy data over" << std::endl;
+
+    auto tensor = torch::from_blob(id_ptr, {input_size, ids_num}, option);
+    tensors.push_back(tensor);
+    env->ReleasePrimitiveArrayCritical(ids, c_ptr, 0);
+  }
+  inputs->emplace_back(tensors);
+  ptrs->push_back(std::make_pair(key, p_ids));
+  env->ReleasePrimitiveArrayCritical(data_lens, p_void_data_len, 0);
 }
 
 // self defined add inputs for dssm

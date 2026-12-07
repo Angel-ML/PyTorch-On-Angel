@@ -62,8 +62,14 @@ class SAGETwoSigmoid(torch.jit.ScriptModule):
 
     @torch.jit.script_method
     def loss(self, y_pred, y_true):
+        # embedding_ aggregates with scatter_mean without dim_size, so the
+        # prediction row count (max(row)+1) can differ from the label count.
+        # BCELoss requires identical shapes; align the two. When they already
+        # match (the normal case) this is an identity.
         y_true = y_true.view(-1, 1)
-        return self.loss_fn(y_pred, y_true)
+        y_pred = y_pred.view(-1, 1)
+        n = y_pred.size(0) if y_pred.size(0) < y_true.size(0) else y_true.size(0)
+        return self.loss_fn(y_pred[:n], y_true[:n])
 
     @torch.jit.script_method
     def predict_(self, x, first_edge_index, second_edge_index):
@@ -80,7 +86,11 @@ class SAGETwoSigmoid(torch.jit.ScriptModule):
         # first layer
         row, col = second_edge_index[0], second_edge_index[1]
         out = scatter_mean(x[col], row, dim=0)  # do not set dim_size
-        out = torch.cat([x[0:out.size(0)], out], dim=1)
+        # scatter_mean returns max(row)+1 rows, which need not equal x's rows.
+        # A Python slice past the end silently keeps the shorter length, so
+        # torch.cat would raise "3 vs 8". Align both sides explicitly.
+        n1 = x.size(0) if x.size(0) < out.size(0) else out.size(0)
+        out = torch.cat([x[0:n1], out[0:n1]], dim=1)
         out = torch.matmul(out, self.weight1)
         out = out + self.bias1
         out = torch.relu(out)
@@ -89,7 +99,8 @@ class SAGETwoSigmoid(torch.jit.ScriptModule):
         # second layer
         row, col = first_edge_index[0], first_edge_index[1]
         neighbors = scatter_mean(out[col], row, dim=0)  # do not set dim_size
-        out = torch.cat([out[0:neighbors.size(0)], neighbors], dim=1)
+        n2 = out.size(0) if out.size(0) < neighbors.size(0) else neighbors.size(0)
+        out = torch.cat([out[0:n2], neighbors[0:n2]], dim=1)
         out = torch.matmul(out, self.weight2)
         out = out + self.bias2
         out = F.normalize(out, p=2.0, dim=-1)

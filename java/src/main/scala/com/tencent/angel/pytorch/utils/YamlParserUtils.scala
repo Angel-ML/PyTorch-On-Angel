@@ -1,6 +1,6 @@
 package com.tencent.angel.pytorch.utils
 
-import com.tencent.angel.graph.utils.Delimiter
+import com.tencent.angel.spark.ml.graph.utils.Delimiter
 import groovy.json.JsonOutput.prettyPrint
 import org.yaml.snakeyaml.Yaml
 import org.yaml.snakeyaml.constructor.CustomClassLoaderConstructor

@@ -188,8 +188,7 @@ class UnsupervisedHGAT(torch.jit.ScriptModule):
                         u_batch_ids=torch.Tensor([]), i_batch_ids=torch.Tensor([]),
                         u_field_ids=torch.Tensor([]), i_field_ids=torch.Tensor([])):
 
-        if self.user_field_num > 0:
-            u, i = self.encode_feat(u, i, u_batch_ids, i_batch_ids, u_field_ids, i_field_ids)
+        u, i = self.encode_feat(u, i, u_batch_ids, i_batch_ids, u_field_ids, i_field_ids)
 
         user_emb = self.embedding__(u, i, first_u_edge_index, first_i_edge_index, "u")
 
@@ -201,8 +200,7 @@ class UnsupervisedHGAT(torch.jit.ScriptModule):
                         u_batch_ids=torch.Tensor([]), i_batch_ids=torch.Tensor([]),
                         u_field_ids=torch.Tensor([]), i_field_ids=torch.Tensor([])):
 
-        if self.user_field_num > 0:
-            u, i = self.encode_feat(u, i, u_batch_ids, i_batch_ids, u_field_ids, i_field_ids)
+        u, i = self.encode_feat(u, i, u_batch_ids, i_batch_ids, u_field_ids, i_field_ids)
 
         item_emb = self.embedding__(i, u, first_u_edge_index, first_i_edge_index, "i")
 

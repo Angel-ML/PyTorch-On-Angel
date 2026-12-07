@@ -87,15 +87,13 @@ class GNNPartition(index: Int,
                    fieldMultiHot: Boolean): Iterator[(Long, String)] = {
 
     val batchIterator = keys.indices.sliding(batchSize, batchSize)
-    val weights = model.readWeights()
     TorchModel.setPath(torchModelPath)
     val torch = TorchModel.get()
 
+    GraphUnsafeBatch.inferenceIterator(model)(TorchModel.put(torch)) {
+    val weights = if (GraphUnsafeBatch.enabled) null else model.readWeights()
     val keyIterator = new Iterator[Array[(Long, String)]] with Serializable {
-      override def hasNext: Boolean = {
-        if (!batchIterator.hasNext) TorchModel.put(torch)
-        batchIterator.hasNext
-      }
+      override def hasNext: Boolean = batchIterator.hasNext
 
       override def next: Array[(Long, String)] = {
         val batch = batchIterator.next().toArray
@@ -124,6 +122,7 @@ class GNNPartition(index: Int,
     } else {
       keyIterator.flatMap(f => f.iterator)
     }
+    }
   }
 
   def genEmbeddingBatch(batchIdx: Array[Int],
@@ -136,9 +135,15 @@ class GNNPartition(index: Int,
                         fieldMultiHot: Boolean): Iterator[(Long, String)] = {
 
     val batchIds = batchIdx.map(idx => keys(idx))
-    val params = makeParams(batchIdx, numSample, featureDim, model, false, fieldNum, fieldMultiHot)
-    params.put("weights", weights)
-    val output = torch.gcnEmbedding(params)
+    val output = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, "embedding_", fieldNum > 0) {
+        makeParams(batchIdx, numSample, featureDim, model, false, fieldNum, fieldMultiHot)
+      }.asInstanceOf[Array[Float]]
+    } else {
+      val params = makeParams(batchIdx, numSample, featureDim, model, false, fieldNum, fieldMultiHot)
+      params.put("weights", weights)
+      torch.gcnEmbedding(params)
+    }
     assert(output.length % batchIdx.length == 0)
     val outputDim = output.length / batchIdx.length
     output.sliding(outputDim, outputDim)
@@ -163,9 +168,15 @@ class GNNPartition(index: Int,
                                   torch: TorchModel,
                                   fieldNum: Int,
                                   fieldMultiHot: Boolean): Iterator[(Long, String)] = {
-    val params = makeParams(nodes, featureDim, model, fieldNum, fieldMultiHot)
-    params.put("weights", weights)
-    val output = torch.gcnEmbedding(params)
+    val output = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, "embedding_", fieldNum > 0) {
+        makeParams(nodes, featureDim, model, fieldNum, fieldMultiHot)
+      }.asInstanceOf[Array[Float]]
+    } else {
+      val params = makeParams(nodes, featureDim, model, fieldNum, fieldMultiHot)
+      params.put("weights", weights)
+      torch.gcnEmbedding(params)
+    }
     assert(output.length % nodes.length == 0)
     val outputDim = output.length / nodes.length
     output.sliding(outputDim, outputDim)

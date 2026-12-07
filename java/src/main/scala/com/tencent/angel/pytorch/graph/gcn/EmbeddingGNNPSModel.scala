@@ -40,6 +40,10 @@ class EmbeddingGNNPSModel(graph: PSMatrix,
                           embeddings: Map[Int, PSMatrix],
                           embedDims: Map[Int, Int]) extends GNNPSModel(graph, weights, labels, testLabels) {
 
+  private def embeddingMatrix(name: Int): PSMatrix =
+    Option(embeddings).flatMap(_.get(name)).getOrElse(
+      throw new IllegalArgumentException(s"Feature embedding matrix $name is not initialized"))
+
   def readNodeTypes(keys: Array[Long]): LongIntVector =
     nodeTypes.pull(keys.clone()).asInstanceOf[LongIntVector]
 
@@ -90,10 +94,16 @@ class EmbeddingGNNPSModel(graph: PSMatrix,
     context.asyncPsfUpdate(func).get()
   }
 
-  def getContext(dstNodes: Array[Long], negativeSamples: Array[Array[Long]]): Long2ObjectOpenHashMap[Array[Float]] = {
+  def getContext(dstNodes: Array[Long], negativeSamples: Array[Array[Long]],
+                 dim: Int = -1): Long2ObjectOpenHashMap[Array[Float]] = {
     val all_nodes = dstNodes.union(negativeSamples.flatMap(x => x))
-    val func = new UniversalEmbeddingGet(new GetNodeAttrsParam(context.id, all_nodes))
-    context.psfGet(func).asInstanceOf[GetFloatArrayAttrsResult].getNodeIdToContents
+    if (com.tencent.angel.pytorch.optim.UnsafePSOps.enabled && dim > 0) {
+      val values = com.tencent.angel.pytorch.optim.UnsafePSOps.pullNodesAsArray(context, all_nodes, dim)
+      FeatureCompat.nodeRows(all_nodes, dim, values)
+    } else {
+      val func = new UniversalEmbeddingGet(new GetNodeAttrsParam(context.id, all_nodes))
+      context.psfGet(func).asInstanceOf[GetFloatArrayAttrsResult].getNodeIdToContents
+    }
   }
 
   def initNeighbors(keys: Array[(Long, Iterable[(Long, Int)])], numBatch: Int): Unit = {
@@ -129,6 +139,20 @@ class EmbeddingGNNPSModel(graph: PSMatrix,
   }
 
   def embeddingStep(nodeId: Array[Long], grads: Array[IElement], optim: AsyncOptim): Unit = {
+    if (com.tencent.angel.pytorch.optim.UnsafePSOps.enabled && grads.nonEmpty
+        && grads.length == nodeId.length && grads(0).isInstanceOf[EmbeddingOrGrad]) {
+      val dim = grads(0).asInstanceOf[EmbeddingOrGrad].getValues.length
+      if (dim > 0) {
+        val values = new Array[Float](Math.multiplyExact(nodeId.length, dim))
+        for (i <- grads.indices) {
+          val row = grads(i).asInstanceOf[EmbeddingOrGrad].getValues
+          System.arraycopy(row, 0, values, i * dim, math.min(dim, row.length))
+        }
+        com.tencent.angel.pytorch.optim.UnsafePSOps.updateNodesAsArray(
+          context, nodeId, dim, values, optim)
+        return
+      }
+    }
     optim.asyncUpdate(context, nodeId, grads).get()
   }
 
@@ -141,9 +165,9 @@ class EmbeddingGNNPSModel(graph: PSMatrix,
     }
 
     val result = graph.psfGet(
-      new SampleNeighborByType(new SampleNeighborByTypeParam(graph.id, keys, count, sampleType, node_or_edge_type)))
+      new SampleNeighborByType(new SampleNeighborByTypeParam(graph.id, keys, count, sampleType, node_or_edge_type, com.tencent.angel.graph.data.NeighborStorageType.LONGARRAY)))
       .asInstanceOf[SampleNeighborResultByType]
-    result.getNodeIdToSampleNeighbors
+    FeatureCompat.neighbors(result.getNodeIdToSampleNeighbors)
   }
 
   override
@@ -180,7 +204,7 @@ class EmbeddingGNNPSModel(graph: PSMatrix,
     val fin = featureNum
     val fout = embeddingDim.toLong
     val initFunc = InitUtils.apply(initMethod, fin, fout)
-    val embedding = embeddings.getOrElse(embeddingName, null)
+    val embedding = embeddingMatrix(embeddingName)
     val func = new UniversalEmbeddingInitAsNodes(
       new UniversalEmbeddingInitParam(embedding.id, nodeIds, seed, embeddingDim, numSlots, initFunc.getFloats(), initFunc.getInts()))
     embedding.psfUpdate(func).get()
@@ -199,7 +223,7 @@ class EmbeddingGNNPSModel(graph: PSMatrix,
   }
 
   def initExtraEmbeddingsByBatch(batchKeys: Array[Long], batchEmbeddings: Array[IntFloatVector], embeddingName: Int, slot: Int): Unit = {
-    val embedding = embeddings.getOrElse(embeddingName, null.asInstanceOf[PSMatrix])
+    val embedding = embeddingMatrix(embeddingName)
     val dim = embedDims.getOrElse(embeddingName, -1)
     val features = new Array[IElement](batchEmbeddings.length)
     for (i <- features.indices) {
@@ -210,19 +234,83 @@ class EmbeddingGNNPSModel(graph: PSMatrix,
     embedding.asyncPsfUpdate(func).get()
   }
 
+  private def unsafeDim(graphType: Int): Int =
+    embedDims.getOrElse(graphType, throw new IllegalArgumentException(s"Unknown embedding dim $graphType"))
+
+  def featureEmbeddingSize(graphType: Int): Int = unsafeDim(graphType)
+
+  def getContextUnsafe(ids: Array[Long], dim: Int,
+                       output: com.tencent.angel.pytorch.unsafe.OneDimFloatArray): Unit =
+    com.tencent.angel.pytorch.optim.UnsafePSOps.pullNodes(context, ids, dim, output)
+
+  def contextStepUnsafe(ids: Array[Long], dim: Int,
+                        grads: com.tencent.angel.pytorch.unsafe.OneDimFloatArray,
+                        optim: AsyncOptim): Unit =
+    com.tencent.angel.pytorch.optim.UnsafePSOps.updateNodes(context, ids, dim, grads, optim)
+
+  def getEmbeddingUnsafe(indices: Array[Long], graphType: Int,
+                         output: com.tencent.angel.pytorch.unsafe.OneDimFloatArray): Unit =
+    com.tencent.angel.pytorch.optim.UnsafePSOps.pullNodes(
+      embeddingMatrix(graphType), indices, unsafeDim(graphType), output)
+
+  def updateEmbeddingUnsafe(indices: Array[Long], graphType: Int,
+                            grads: com.tencent.angel.pytorch.unsafe.OneDimFloatArray,
+                            optim: AsyncOptim): Unit =
+    com.tencent.angel.pytorch.optim.UnsafePSOps.updateNodes(
+      embeddingMatrix(graphType), indices, unsafeDim(graphType), grads, optim)
+
   def getEmbedding(indices: Array[Long], graphType: Int): Long2ObjectOpenHashMap[Array[Float]] = {
-    val embedding = embeddings.getOrElse(graphType, null)
-    val func = new UniversalEmbeddingGet(new GetNodeAttrsParam(embedding.id, indices))
+    if (com.tencent.angel.pytorch.optim.UnsafePSOps.enabled) {
+      val dim = unsafeDim(graphType)
+      val values = com.tencent.angel.pytorch.optim.UnsafePSOps.pullNodesAsArray(
+        embeddingMatrix(graphType), indices, dim)
+      FeatureCompat.nodeRows(indices, dim, values)
+    } else {
+      val embedding = embeddingMatrix(graphType)
+      val func = new UniversalEmbeddingGet(new GetNodeAttrsParam(embedding.id, indices))
+      embedding.psfGet(func).asInstanceOf[GetFloatArrayAttrsResult].getNodeIdToContents
+    }
+  }
+
+  def getEmbedding(indices: Array[Int], graphType: Int): Array[Vector] = {
+    if (com.tencent.angel.pytorch.optim.UnsafePSOps.enabled) {
+      val dim = unsafeDim(graphType)
+      val values = com.tencent.angel.pytorch.optim.UnsafePSOps.pullNodesAsArray(
+        embeddingMatrix(graphType), indices.map(_.toLong), dim)
+      FeatureCompat.embeddingColumns(indices, dim, values)
+    } else {
+      val values = getEmbeddingUnsafeLegacy(indices, graphType)
+      FeatureCompat.embeddingRows(indices, values, embedDims.getOrElse(graphType, -1))
+    }
+  }
+
+  private def getEmbeddingUnsafeLegacy(indices: Array[Int], graphType: Int): Long2ObjectOpenHashMap[Array[Float]] = {
+    val embedding = embeddingMatrix(graphType)
+    val func = new UniversalEmbeddingGet(new GetNodeAttrsParam(embedding.id, indices.map(_.toLong)))
     embedding.psfGet(func).asInstanceOf[GetFloatArrayAttrsResult].getNodeIdToContents
   }
 
   def updateEmbedding(grads: Array[Vector], optim: AsyncOptim, graphType: Int): Unit = {
-    val dim = embedDims.getOrElse(graphType, -1)
-    optim.update(embeddings.getOrElse(graphType, null.asInstanceOf[PSMatrix]), dim, (0 until dim).toArray, grads)
+    val dim = unsafeDim(graphType)
+    if (com.tencent.angel.pytorch.optim.UnsafePSOps.enabled) {
+      val (indices, values) = FeatureCompat.columnGradients(grads, dim)
+      if (indices.nonEmpty)
+        com.tencent.angel.pytorch.optim.UnsafePSOps.updateNodesAsArray(
+          embeddingMatrix(graphType), indices.map(_.toLong), dim, values, optim)
+    } else optim.update(embeddingMatrix(graphType), dim, (0 until dim).toArray, grads)
   }
 
   def updateEmbedding(grads: Long2ObjectOpenHashMap[Array[Float]], optim: AsyncOptim, graphType: Int): Unit = {
-    val embedding = embeddings.getOrElse(graphType, null)
+    if (com.tencent.angel.pytorch.optim.UnsafePSOps.enabled) {
+      val dim = unsafeDim(graphType)
+      val ids = grads.keySet().toLongArray
+      val values = FeatureCompat.nodeGradients(ids, dim, grads)
+      if (ids.nonEmpty)
+        com.tencent.angel.pytorch.optim.UnsafePSOps.updateNodesAsArray(
+          embeddingMatrix(graphType), ids, dim, values, optim)
+      return
+    }
+    val embedding = embeddingMatrix(graphType)
     val gradsElements = new Array[IElement](grads.size())
     val ids = new Array[Long](gradsElements.length)
 
@@ -313,7 +401,7 @@ object EmbeddingGNNPSModel {
     weightsMatrixContext.setPartitionerClass(classOf[ColumnRangePartitioner])
     weightsMatrixContext.setMaxColNumInBlock(maxColBlock)
 
-    val embeddings = if (embedDims.size > 1) {
+    val embeddings = if (featureIds.nonEmpty && embedDims.nonEmpty) {
       val featureNumMap = new mutable.HashMap[Int, Long]()
       if (featureIds.nonEmpty) {
         featureIds.get.map { case (name, rdd) =>

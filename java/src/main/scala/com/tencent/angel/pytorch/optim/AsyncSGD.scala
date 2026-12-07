@@ -38,7 +38,7 @@ class AsyncSGD(eta: Double, decay: Double) extends AsyncOptim(eta, decay) {
 
   override def asyncUpdate(matrix: PSMatrix, offset: Int, rowIds: Array[Int], grads: Array[Vector]): Future[VoidResult] = {
     grads.zip(rowIds).foreach(f => f._1.setRowId(f._2))
-    val param = new AsyncOptimParam(matrix.id, grads, Array(eta), Array(offset, getNumSlots()))
+    val param = new AsyncOptimParam(matrix.id, grads, Array(getCurrentEta), Array(offset, getNumSlots()))
     val func = new AsyncSGDFunc(param)
     matrix.psfUpdate(func)
   }
@@ -58,4 +58,8 @@ class AsyncSGD(eta: Double, decay: Double) extends AsyncOptim(eta, decay) {
 
   override def toString: String =
     s"AsyncSGD ${super.toString}"
+
+  override def getIntParams: Array[Int] = Array[Int](getType)
+
+  override def getFloatsParams: Array[Float] = Array[Float](getCurrentEta.toFloat)
 }

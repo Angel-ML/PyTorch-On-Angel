@@ -20,6 +20,7 @@ import java.io.File
 import java.util.concurrent.Future
 import java.util.{ArrayList => JArrayList}
 
+import com.tencent.angel.ml.math2.VFactory
 import com.tencent.angel.ml.math2.matrix.CooLongFloatMatrix
 import com.tencent.angel.ml.math2.storage.{IntFloatDenseVectorStorage, IntFloatSparseVectorStorage}
 import com.tencent.angel.ml.math2.vector.{IntFloatVector, Vector}
@@ -32,8 +33,10 @@ import com.tencent.angel.ps.storage.partitioner.ColumnRangePartitioner
 import com.tencent.angel.psagent.PSAgentContext
 import com.tencent.angel.psagent.matrix.transport.FutureResult
 import com.tencent.angel.pytorch.data.SampleParser
-import com.tencent.angel.pytorch.optim.AsyncOptim
+import com.tencent.angel.pytorch.graph.gcn.FeatureCompat
+import com.tencent.angel.pytorch.optim.{AsyncOptim, InternalPSOps, UnsafePSOps}
 import com.tencent.angel.pytorch.torch.TorchModel
+import com.tencent.angel.pytorch.unsafe.UnsafePSBatch
 import com.tencent.angel.spark.context.PSContext
 import com.tencent.angel.spark.models.impl.{PSMatrixImpl, PSVectorImpl}
 import com.tencent.angel.spark.models.{PSMatrix, PSVector}
@@ -252,7 +255,7 @@ class ParTorchModel(optim: AsyncOptim, path: String) extends Serializable {
   /* pull functions */
 
   def pullWeightBias(indices: Array[Int], useAsync: Boolean): (IntFloatVector, IntFloatVector) = {
-    if (useAsync) {
+    if (useAsync && !unsafe) {
       val weightFuture = asyncPullWeight(indices)
       val biasFuture = asyncPullBias()
       (weightFuture.get.asInstanceOf[IntFloatVector], biasFuture.get.asInstanceOf[IntFloatVector])
@@ -262,7 +265,7 @@ class ParTorchModel(optim: AsyncOptim, path: String) extends Serializable {
   }
 
   def pullMatsEmbeddings(indices: Array[Int], useAsync: Boolean): (IntFloatVector, Array[Array[IntFloatVector]]) = {
-    if (useAsync) {
+    if (useAsync && !unsafe) {
       val matsFuture = asyncPullMats()
       val embeddingsListFuture = asyncPullEmbeddingsList(indices)
       val embeddingsList = new ArrayBuffer[Array[IntFloatVector]]()
@@ -276,7 +279,7 @@ class ParTorchModel(optim: AsyncOptim, path: String) extends Serializable {
   }
 
   def pullWeightBiasEmbedding(indices: Array[Int], useAsync: Boolean): (IntFloatVector, IntFloatVector, Array[IntFloatVector]) = {
-    if (useAsync) {
+    if (useAsync && !unsafe) {
       val weightFuture = asyncPullWeight(indices)
       val biasFuture = asyncPullBias()
       val embeddingFuture = asyncPullEmbeddings(indices)
@@ -289,7 +292,7 @@ class ParTorchModel(optim: AsyncOptim, path: String) extends Serializable {
   }
 
   def pullWeightBiasEmbeddingMats(indices: Array[Int], useAsync: Boolean): (IntFloatVector, IntFloatVector, Array[IntFloatVector], IntFloatVector) = {
-    if (useAsync) {
+    if (useAsync && !unsafe) {
       val weightFuture = asyncPullWeight(indices)
       val biasFuture = asyncPullBias()
       val embeddingFuture = asyncPullEmbeddings(indices)
@@ -303,29 +306,55 @@ class ParTorchModel(optim: AsyncOptim, path: String) extends Serializable {
     }
   }
 
+  private def unsafe: Boolean = UnsafePSOps.enabled
+
+  private def sparseVector(dim: Int, indices: Array[Int], values: Array[Float]): IntFloatVector = {
+    val vector = VFactory.sparseFloatVector(dim)
+    var i = 0
+    while (i < indices.length) { vector.set(indices(i), values(i)); i += 1 }
+    vector
+  }
+
+  private def unsafeColumns(matrix: PSMatrix, dim: Int, indices: Array[Int]): Array[IntFloatVector] = {
+    val values = UnsafePSOps.pullAsArray(matrix, (0 until dim).toArray, indices)
+    FeatureCompat.embeddingColumns(indices, dim, values).map(_.asInstanceOf[IntFloatVector])
+  }
+
   def pullBias(): IntFloatVector =
-    bias.pull().asInstanceOf[IntFloatVector]
+    if (unsafe) {
+      val buffer = UnsafePSBatch.ensure().floats("bias", 1)
+      if (InternalPSOps.enabled) InternalPSOps.readWeightsUnsafe(bias, buffer)
+      else UnsafePSOps.pull(bias, Array(0), buffer)
+      VFactory.denseFloatVector(buffer.getJavaArray)
+    } else InternalPSOps.densePull(bias)
 
   def pullWeight(indices: Array[Int]): IntFloatVector =
-    weights.pull(indices).asInstanceOf[IntFloatVector]
+    if (unsafe) {
+      val buffer = UnsafePSBatch.ensure().floats("weights", indices.length)
+      UnsafePSOps.pull(weights, indices, buffer)
+      sparseVector(Math.toIntExact(weights.dimension), indices, buffer.getJavaArray)
+    } else weights.pull(indices).asInstanceOf[IntFloatVector]
 
   def pullWeight(): IntFloatVector =
     weights.pull().asInstanceOf[IntFloatVector]
 
-  def pullEmbeddings(indices: Array[Int]): Array[IntFloatVector] = {
-    val rows = (0 until params.embeddingDim).toArray
-    return embedding.pull(rows, indices).map(f => f.asInstanceOf[IntFloatVector])
-  }
+  def pullEmbeddings(indices: Array[Int]): Array[IntFloatVector] =
+    if (unsafe) unsafeColumns(embedding, params.embeddingDim, indices)
+    else embedding.pull((0 until params.embeddingDim).toArray, indices).map(_.asInstanceOf[IntFloatVector])
 
-  def pullEmbeddingsList(indices: Array[Int]): Array[Array[IntFloatVector]] = {
-    val embeddingsList = new ArrayBuffer[Array[IntFloatVector]]()
-    for(i <- 0 until embeddings.size()) {
-      val embedding = embeddings.get(i)
-      val rows = (0 until params.embeddingsSizes(i)).toArray
-      embeddingsList.append(embedding.pull(rows, indices).map(f => f.asInstanceOf[IntFloatVector]))
+  def pullEmbeddingsList(indices: Array[Int]): Array[Array[IntFloatVector]] =
+    if (unsafe)
+      (0 until embeddings.size()).map(i =>
+        unsafeColumns(embeddings.get(i), params.embeddingsSizes(i), indices)).toArray
+    else {
+      val embeddingsList = new ArrayBuffer[Array[IntFloatVector]]()
+      for(i <- 0 until embeddings.size()) {
+        val embedding = embeddings.get(i)
+        val rows = (0 until params.embeddingsSizes(i)).toArray
+        embeddingsList.append(embedding.pull(rows, indices).map(f => f.asInstanceOf[IntFloatVector]))
+      }
+      embeddingsList.toArray
     }
-    embeddingsList.toArray
-  }
 
   def pullEmbeddingsList(): Array[Array[IntFloatVector]] = {
     val embeddingsList = new ArrayBuffer[Array[IntFloatVector]]()
@@ -343,7 +372,13 @@ class ParTorchModel(optim: AsyncOptim, path: String) extends Serializable {
   }
 
   def pullMats(): IntFloatVector =
-    mats.pull().asInstanceOf[IntFloatVector]
+    if (unsafe) {
+      val size = Math.toIntExact(mats.dimension)
+      val buffer = UnsafePSBatch.ensure().floats("mats", size)
+      if (InternalPSOps.enabled) InternalPSOps.readWeightsUnsafe(mats, buffer)
+      else UnsafePSOps.pull(mats, buffer)
+      VFactory.denseFloatVector(buffer.getJavaArray)
+    } else InternalPSOps.densePull(mats)
 
   def asyncPullBias(): Future[Vector] =
     bias.asyncPull()
@@ -371,7 +406,7 @@ class ParTorchModel(optim: AsyncOptim, path: String) extends Serializable {
 
   /* push functions */
   def pushWeightBias(weightGrad: IntFloatVector, biasGrad: IntFloatVector, useAsync: Boolean): Unit = {
-    if (useAsync) {
+    if (useAsync && !unsafe) {
       asyncPushWeight(weightGrad)
       asyncPushBias(biasGrad)
     } else {
@@ -381,7 +416,7 @@ class ParTorchModel(optim: AsyncOptim, path: String) extends Serializable {
   }
 
   def pushWeightBiasMats(weightGrad: IntFloatVector, biasGrad: IntFloatVector, matsGrad: IntFloatVector, useAsync: Boolean): Unit = {
-    if (useAsync) {
+    if (useAsync && !unsafe) {
       asyncPushWeight(weightGrad)
       asyncPushBias(biasGrad)
       asyncPushMats(matsGrad)
@@ -393,7 +428,7 @@ class ParTorchModel(optim: AsyncOptim, path: String) extends Serializable {
   }
 
   def pushEmbeddingsMats(matsGrad: IntFloatVector, embeddingsListGrads: Array[Array[IntFloatVector]], useAsync: Boolean): Unit = {
-    if (useAsync) {
+    if (useAsync && !unsafe) {
       asyncPushMats(matsGrad)
       asyncPushEmbeddingsList(embeddingsListGrads)
     } else {
@@ -404,7 +439,7 @@ class ParTorchModel(optim: AsyncOptim, path: String) extends Serializable {
 
   def pushWeightBiasEmbedding(weightGrad: IntFloatVector, biasGrad: IntFloatVector,
                               embeddingGrads: Array[IntFloatVector], useAsync: Boolean): Unit = {
-    if (useAsync) {
+    if (useAsync && !unsafe) {
       asyncPushWeight(weightGrad)
       asyncPushBias(biasGrad)
       asyncPushEmbedding(embeddingGrads)
@@ -418,7 +453,7 @@ class ParTorchModel(optim: AsyncOptim, path: String) extends Serializable {
   def pushWeightBiasEmbeddingMats(weightGrad: IntFloatVector, biasGrad: IntFloatVector,
                                   embeddingGrads: Array[IntFloatVector], matsGrad: IntFloatVector,
                                   useAsync: Boolean) = {
-    if (useAsync) {
+    if (useAsync && !unsafe) {
       asyncPushWeight(weightGrad)
       asyncPushBias(biasGrad)
       asyncPushEmbedding(embeddingGrads)
@@ -431,26 +466,43 @@ class ParTorchModel(optim: AsyncOptim, path: String) extends Serializable {
     }
   }
 
+  private def updateColumns(matrix: PSMatrix, dim: Int, grads: Array[IntFloatVector]): Unit = {
+    val (indices, values) = FeatureCompat.columnGradients(grads.map(_.asInstanceOf[Vector]), dim)
+    if (indices.nonEmpty) UnsafePSOps.update(matrix, (0 until dim).toArray, indices, values, dim, optim)
+  }
+
   def pushBias(grad: IntFloatVector): Unit =
-    optim.update(bias, 1, grad)
+    if (unsafe) UnsafePSOps.update(bias, Array(0), Array(grad.get(0)), optim)
+    else optim.update(bias, 1, grad)
 
   def pushWeight(grad: IntFloatVector): Unit =
-    optim.update(weights, 1, grad)
+    if (unsafe) {
+      val indices = grad.getStorage.getIndices
+      val values = grad.getStorage.getValues
+      if (indices.nonEmpty) UnsafePSOps.update(weights, indices, values, optim)
+    } else optim.update(weights, 1, grad)
 
-  def pushEmbedding(grads: Array[IntFloatVector]): Unit = {
-    val rows = (0 until params.embeddingDim).toArray
-    optim.update(embedding, params.embeddingDim, rows, grads.map(f => f.asInstanceOf[Vector]))
-  }
+  def pushEmbedding(grads: Array[IntFloatVector]): Unit =
+    if (unsafe) updateColumns(embedding, params.embeddingDim, grads)
+    else optim.update(embedding, params.embeddingDim, (0 until params.embeddingDim).toArray,
+      grads.map(f => f.asInstanceOf[Vector]))
 
-  def pushEmbeddingsList(grads: Array[Array[IntFloatVector]]): Unit = {
-    for(index <- grads.indices) {
-      val rows = (0 until params.embeddingsSizes(index)).toArray
-      optim.update(embedding, params.embeddingsSizes(index), rows, grads.map(f => f.asInstanceOf[Vector]))
+  def pushEmbeddingsList(grads: Array[Array[IntFloatVector]]): Unit =
+    if (unsafe)
+      for (index <- grads.indices)
+        updateColumns(embeddings.get(index), params.embeddingsSizes(index), grads(index))
+    else {
+      for(index <- grads.indices) {
+        val rows = (0 until params.embeddingsSizes(index)).toArray
+        optim.update(embedding, params.embeddingsSizes(index), rows, grads.map(f => f.asInstanceOf[Vector]))
+      }
     }
-  }
 
   def pushMats(grad: IntFloatVector): Unit =
-    optim.update(mats, 1, grad)
+    if (unsafe) {
+      val values = grad.getStorage.getValues
+      UnsafePSOps.update(mats, (0 until values.length).toArray, values, optim)
+    } else optim.update(mats, 1, grad)
 
   def asyncPushBias(grad: IntFloatVector): Future[VoidResult] =
     optim.asyncUpdate(bias, 1, grad)
@@ -600,23 +652,27 @@ class ParTorchModel(optim: AsyncOptim, path: String) extends Serializable {
   def optimize(batch: Array[String]): Double = {
     TorchModel.setPath(path)
     val torchModel = TorchModel.get()
-    val tuple3 = SampleParser.parse(batch, torchModel.getType)
-    val (coo, fields, targets) = (tuple3._1, tuple3._2, tuple3._3)
+    try {
+      if (unsafe) UnsafePSBatch.begin()
+      val tuple3 = SampleParser.parse(batch, torchModel.getType)
+      val (coo, fields, targets) = (tuple3._1, tuple3._2, tuple3._3)
 
-    val loss = TorchModelType.withName(torchModel.getType) match {
-      case TorchModelType.BIAS_WEIGHT =>
-        optimizeBiasWeight(torchModel, batch.length, coo, targets)
-      case TorchModelType.EMBEDDINGS_MATS =>
-        optimizeEmbeddingsMats(torchModel, batch.length, coo, targets)
-      case TorchModelType.BIAS_WEIGHT_EMBEDDING =>
-        optimizeBiasWeightEmbedding(torchModel, batch.length, coo, targets)
-      case TorchModelType.BIAS_WEIGHT_EMBEDDING_MATS =>
-        optimizeBiasWeightEmbeddingMats(torchModel, batch.length, coo, targets)
-      case TorchModelType.BIAS_WEIGHT_EMBEDDING_MATS_FIELD =>
-        optimizeBiasWeightEmbeddingMatsField(torchModel, batch.length, coo, fields, targets)
+      TorchModelType.withName(torchModel.getType) match {
+        case TorchModelType.BIAS_WEIGHT =>
+          optimizeBiasWeight(torchModel, batch.length, coo, targets)
+        case TorchModelType.EMBEDDINGS_MATS =>
+          optimizeEmbeddingsMats(torchModel, batch.length, coo, targets)
+        case TorchModelType.BIAS_WEIGHT_EMBEDDING =>
+          optimizeBiasWeightEmbedding(torchModel, batch.length, coo, targets)
+        case TorchModelType.BIAS_WEIGHT_EMBEDDING_MATS =>
+          optimizeBiasWeightEmbeddingMats(torchModel, batch.length, coo, targets)
+        case TorchModelType.BIAS_WEIGHT_EMBEDDING_MATS_FIELD =>
+          optimizeBiasWeightEmbeddingMatsField(torchModel, batch.length, coo, fields, targets)
+      }
+    } finally {
+      TorchModel.put(torchModel)
+      UnsafePSBatch.closeCurrent()
     }
-    TorchModel.put(torchModel)
-    loss
   }
 
   def optimizeBiasWeight(torchModel: TorchModel, batchSize: Int, batch: CooLongFloatMatrix, targets: Array[Float]): Double = {
@@ -825,28 +881,28 @@ class ParTorchModel(optim: AsyncOptim, path: String) extends Serializable {
   def predict(batch: Array[String]): (Array[String], Array[Float]) = {
     TorchModel.setPath(path)
     val torchModel = TorchModel.get()
-    val tuple3 = SampleParser.parsePredict(batch, torchModel.getType)
-    val (coo, fields, targets) = (tuple3._1, tuple3._2, tuple3._3)
+    try {
+      if (unsafe) UnsafePSBatch.begin()
+      val tuple3 = SampleParser.parsePredict(batch, torchModel.getType)
+      val (coo, fields, targets) = (tuple3._1, tuple3._2, tuple3._3)
 
-    TorchModelType.withName(torchModel.getType) match {
-      case TorchModelType.BIAS_WEIGHT =>
-        TorchModel.put(torchModel)
-        return (targets, predictBiasWeight(torchModel, batch.length, coo))
-      case TorchModelType.EMBEDDINGS_MATS =>
-        TorchModel.put(torchModel)
-        return (targets, predictEmbeddingsMats(torchModel, batch.length, coo))
-      case TorchModelType.BIAS_WEIGHT_EMBEDDING =>
-        TorchModel.put(torchModel)
-        return (targets, predictBiasWeightEmbedding(torchModel, batch.length, coo))
-      case TorchModelType.BIAS_WEIGHT_EMBEDDING_MATS =>
-        TorchModel.put(torchModel)
-        return (targets, predictBiasWeightEmbeddingMats(torchModel, batch.length, coo))
-      case TorchModelType.BIAS_WEIGHT_EMBEDDING_MATS_FIELD =>
-        TorchModel.put(torchModel)
-        return (targets, predictBiasWeightEmbeddingMatsField(torchModel, batch.length, coo, fields))
+      val output = TorchModelType.withName(torchModel.getType) match {
+        case TorchModelType.BIAS_WEIGHT =>
+          predictBiasWeight(torchModel, batch.length, coo)
+        case TorchModelType.EMBEDDINGS_MATS =>
+          predictEmbeddingsMats(torchModel, batch.length, coo)
+        case TorchModelType.BIAS_WEIGHT_EMBEDDING =>
+          predictBiasWeightEmbedding(torchModel, batch.length, coo)
+        case TorchModelType.BIAS_WEIGHT_EMBEDDING_MATS =>
+          predictBiasWeightEmbeddingMats(torchModel, batch.length, coo)
+        case TorchModelType.BIAS_WEIGHT_EMBEDDING_MATS_FIELD =>
+          predictBiasWeightEmbeddingMatsField(torchModel, batch.length, coo, fields)
+      }
+      (targets, output)
+    } finally {
+      TorchModel.put(torchModel)
+      UnsafePSBatch.closeCurrent()
     }
-    TorchModel.put(torchModel)
-    return null
   }
 
   def predictBiasWeight(torchModel: TorchModel, batchSize: Int, batch: CooLongFloatMatrix): Array[Float] = {

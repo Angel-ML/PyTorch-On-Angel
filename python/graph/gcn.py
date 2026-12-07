@@ -27,16 +27,27 @@ class GCN(torch.jit.ScriptModule):
         self.conv2 = GCNConv(hidden_dim, num_classes)
 
     @torch.jit.script_method
-    def forward_(self, x, edge_index):
-        # type: (Tensor, Tensor) -> Tensor
-        x = F.relu(self.conv1(x, edge_index))
-        # x = F.dropout(x, training=self.training)
+    def forward_(self, x, edge_index, batch_size=-1):
+        # type: (Tensor, Tensor, int) -> Tensor
+        x = self.embedding_(x, edge_index)
         x = self.conv2(x, edge_index)
+        if batch_size >= 0:
+            x = x[:batch_size]
         return F.log_softmax(x, dim=1)
 
     @torch.jit.script_method
+    def predict_(self, x, edge_index, batch_size=-1):
+        # type: (Tensor, Tensor, int) -> Tensor
+        return self.forward_(x, edge_index, batch_size).argmax(dim=1)
+
+    @torch.jit.script_method
+    def embedding_(self, x, edge_index):
+        # type: (Tensor, Tensor) -> Tensor
+        return F.relu(self.conv1(x, edge_index))
+
+    @torch.jit.script_method
     def loss(self, outputs, targets):
-        return F.nll_loss(outputs, targets)
+        return F.nll_loss(outputs, targets.long())
 
     def get_training(self):
         return self.training
@@ -57,8 +68,18 @@ class GCN2(torch.jit.ScriptModule):
         return F.log_softmax(x, dim=1)
 
     @torch.jit.script_method
+    def predict_(self, x, first_edge_index, second_edge_index):
+        # type: (Tensor, Tensor, Tensor) -> Tensor
+        return self.forward_(x, first_edge_index, second_edge_index).argmax(dim=1)
+
+    @torch.jit.script_method
+    def embedding_(self, x, first_edge_index, second_edge_index):
+        # type: (Tensor, Tensor, Tensor) -> Tensor
+        return F.relu(self.conv1(x, second_edge_index))
+
+    @torch.jit.script_method
     def loss(self, outputs, targets):
-        return F.nll_loss(outputs, targets)
+        return F.nll_loss(outputs, targets.long())
 
     def get_training(self):
         return self.training

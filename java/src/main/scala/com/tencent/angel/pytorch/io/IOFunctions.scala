@@ -17,7 +17,7 @@
 package com.tencent.angel.pytorch.io
 
 import com.tencent.angel.exception.AngelException
-import com.tencent.angel.graph.utils.Delimiter
+import com.tencent.angel.spark.ml.graph.utils.Delimiter
 import com.tencent.angel.pytorch.utils.FileUtils
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.{DataFrame, SparkSession}

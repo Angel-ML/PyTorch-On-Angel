@@ -16,7 +16,6 @@
  */
 package com.tencent.angel.pytorch.graph.gcn
 
-import java.util.{HashMap => JHashMap, Map => JMap}
 import it.unimi.dsi.fastutil.longs.{Long2IntOpenHashMap, LongArrayList, LongOpenHashSet}
 
 class GATPartition(index: Int,
@@ -31,42 +30,10 @@ class GATPartition(index: Int,
                    useSecondOrder: Boolean) extends
   GCNPartition(index, keys, indptr, neighbors, trainIdx, trainLabels, testIdx, testLabels, torchModelPath, useSecondOrder) {
 
-  override
-  def makeParams(batchIdx: Array[Int],
-                 numSample: Int,
-                 featureDim: Int,
-                 model: GNNPSModel,
-                 isTraining: Boolean,
-                 fieldNum: Int,
-                 fieldMultiHot: Boolean): JMap[String, Object] = {
-    val batchKeys = new LongOpenHashSet()
-    val index = new Long2IntOpenHashMap()
-    val srcs = new LongArrayList()
-    val dsts = new LongArrayList()
-
-    for (idx <- batchIdx) {
-      batchKeys.add(keys(idx))
-      index.put(keys(idx), index.size())
-    }
-
-    val (first, second) = MakeEdgeIndex.makeEdgeIndexForAllEdge(batchIdx,
-      keys, indptr, neighbors, srcs, dsts,
+  override protected def sampleEdges(batchIdx: Array[Int], numSample: Int, model: GNNPSModel,
+                                     srcs: LongArrayList, dsts: LongArrayList, batchKeys: LongOpenHashSet,
+                                     index: Long2IntOpenHashMap): (Array[Long], Array[Long]) =
+    MakeEdgeIndex.makeEdgeIndexForAllEdge(batchIdx, keys, indptr, neighbors, srcs, dsts,
       batchKeys, index, numSample, model, useSecondOrder)
-
-    val params = new JHashMap[String, Object]()
-    val (x, batchIds, fieldIds) = MakeSparseBiFeature.makeFeatures(index, featureDim, model, -1, params, fieldNum, fieldMultiHot)
-
-    params.put("first_edge_index", first)
-    if (second != null)
-      params.put("second_edge_index", second)
-    params.put("x", x)
-    if (fieldNum > 0) {
-      params.put("batch_ids", batchIds)
-      params.put("field_ids", fieldIds)
-    }
-    params.put("batch_size", new Integer(batchIdx.length))
-    params.put("feature_dim", new Integer(featureDim))
-    params
-  }
 
 }

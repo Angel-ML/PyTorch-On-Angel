@@ -40,11 +40,12 @@ class GATNEPartition(index: Int,
                  negSampleByNodeType: Boolean,
                  maxIndex: Int,
                  maxIndexMap: mutable.Map[Int, Int],
-                 minIndexMap: mutable.Map[Int, Int]): (Double, Int, Int) = {
+                 minIndexMap: mutable.Map[Int, Int]): (Double, Int, Int) = model.withWeightsGradAccumulation(optim) {
     var lossSum = 0.0
     TorchModel.setPath(torchModelPath)
     val torch = TorchModel.get()
     var numStep = 0
+    try {
     all_nodeTypes.foreach( type_id => {
       val batchIterator = pairs.getOrElse(type_id, Array[(Long, Long, Int)]()).sliding(batchSize, batchSize)
       while (batchIterator.hasNext) {
@@ -56,7 +57,7 @@ class GATNEPartition(index: Int,
         numStep += 1
       }
     })
-    TorchModel.put(torch)
+    } finally TorchModel.put(torch)
     (lossSum, numStep, numStep)
   }
 
@@ -106,10 +107,21 @@ class GATNEPartition(index: Int,
                  numSampleMap: Map[Int, Int],
                  logStep: Int): Double = {
     incCallNum()
+    if (GraphUnsafeBatch.enabled) {
+      val loss = GraphUnsafeBatch.train(model, torch, fieldNumsMap.nonEmpty, optim, false, null, gatne = true) {
+        val params = makeParams(srcNodes, dstNodes, src_type, edgeTypes, negs, featureDimsMap,
+          embedDimsMap, fieldNumsMap, featureSplitIdxsMap, fieldMultiHot, model, all_nodeTypes, all_edgeTypes,
+          schema, contextDim, numNegative, numSampleMap)._1
+        params.put("src_type", Int.box(src_type))
+        params
+      }._1
+      if (logFlag(logStep)) println(s"srcNodesLen=${srcNodes.length} loss=$loss")
+      return loss
+    }
     val (params, context_x, dstIndex) = makeParams(srcNodes, dstNodes, src_type, edgeTypes, negs, featureDimsMap,
       embedDimsMap, fieldNumsMap, featureSplitIdxsMap, fieldMultiHot, model, all_nodeTypes, all_edgeTypes, schema,
       contextDim, numNegative, numSampleMap)
-    val weights = model.readWeights()
+    val weights = if (GraphUnsafeBatch.enabled) null else model.readWeights()
     params.put("weights", weights)
     params.put("src_type", new Integer(src_type))
 
@@ -161,27 +173,27 @@ class GATNEPartition(index: Int,
                         contextDim: Int,
                         numNegative: Int,
                         numSampleMap: Map[Int, Int]): Array[(Long, Int, Array[Float])] = {
-    val weights = model.readWeights()
     TorchModel.setPath(torchModelPath)
     val torch = TorchModel.get()
 
-    all_nodeTypes.flatMap( type_id => {
-      val batchIterator = pairs.getOrElse(type_id, Array[(Long, Long, Int)]()).sliding(batchSize, batchSize)
-      val keyIterator = new Iterator[Array[(Long, Int, Array[Float])]] with Serializable {
-        override def hasNext: Boolean = {
-          if (!batchIterator.hasNext) TorchModel.put(torch)
-          batchIterator.hasNext
-        }
+    val embeddings = GraphUnsafeBatch.inferenceIterator(model)(TorchModel.put(torch)) {
+      val weights = if (GraphUnsafeBatch.enabled) null else model.readWeights()
+      all_nodeTypes.iterator.flatMap { type_id =>
+        val batchIterator = pairs.getOrElse(type_id, Array[(Long, Long, Int)]()).sliding(batchSize, batchSize)
+        val keyIterator = new Iterator[Array[(Long, Int, Array[Float])]] with Serializable {
+          override def hasNext: Boolean = batchIterator.hasNext
 
-        override def next: Array[(Long, Int, Array[Float])] = {
-          val batch = batchIterator.next().toArray
-          val output = genEmbeddingBatch(batch, model, type_id, weights, torch, all_nodeTypes, all_edgeTypes, schema,
-            featureDimsMap, embedDimsMap, fieldNumsMap, featureSplitIdxsMap, fieldMultiHot, contextDim, numNegative, numSampleMap)
-          output.toArray
+          override def next: Array[(Long, Int, Array[Float])] = {
+            val batch = batchIterator.next().toArray
+            val output = genEmbeddingBatch(batch, model, type_id, weights, torch, all_nodeTypes, all_edgeTypes, schema,
+              featureDimsMap, embedDimsMap, fieldNumsMap, featureSplitIdxsMap, fieldMultiHot, contextDim, numNegative, numSampleMap)
+            output.toArray
+          }
         }
+        keyIterator.flatMap(f => f.iterator)
       }
-      keyIterator.flatMap(f => f.iterator)
-    })
+    }
+    try embeddings.toArray finally embeddings.close()
   }
 
   def genEmbeddingBatch(batch: Array[(Long, Long, Int)],
@@ -203,14 +215,20 @@ class GATNEPartition(index: Int,
     val srcNodes = batch.map(f => f._1)
     val dstNodes = batch.map(f => f._2)
     val edgeTypes = batch.map(f => f._3)
-    val (params, _, _) = makeParams(srcNodes, dstNodes, src_type, edgeTypes, null, featureDimsMap, embedDimsMap,
-      fieldNumsMap, featureSplitIdxsMap, fieldMultiHot, model, all_nodeTypes, all_edgeTypes, schema, contextDim,
-      numNegative, numSampleMap, false)
-
-    params.put("weights", weights)
-    params.put("src_type", new Integer(src_type))
-
-    val output = torch.gcnEmbedding(params, fieldNumsMap.nonEmpty)
+    def make(): JMap[String, Object] = {
+      val params = makeParams(srcNodes, dstNodes, src_type, edgeTypes, null, featureDimsMap, embedDimsMap,
+        fieldNumsMap, featureSplitIdxsMap, fieldMultiHot, model, all_nodeTypes, all_edgeTypes, schema, contextDim,
+        numNegative, numSampleMap, false)._1
+      params.put("src_type", Int.box(src_type))
+      params
+    }
+    val output = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, "embedding_", fieldNumsMap.nonEmpty)(make()).asInstanceOf[Array[Float]]
+    } else {
+      val params = make()
+      params.put("weights", weights)
+      torch.gcnEmbedding(params, fieldNumsMap.nonEmpty)
+    }
     assert(output.length % srcNodes.length == 0)
     val outputDim = output.length / srcNodes.length
     output.sliding(outputDim, outputDim)
@@ -269,10 +287,8 @@ class GATNEPartition(index: Int,
       else (new Array[Float](0), new Array[Int](0), new Array[Int](0))
 
       featsMap.append(feat)
-      if (fieldDim > 0) {
-        batchIdsMap.append(b)
-        fieldIdsMap.append(f)
-      }
+      batchIdsMap.append(if (fieldDim > 0 && b != null) b else Array.emptyIntArray)
+      fieldIdsMap.append(if (fieldDim > 0 && f != null) f else Array.emptyIntArray)
       featDims.append(featureDim)
       embedDims.append(embedDim)
     })
@@ -285,8 +301,15 @@ class GATNEPartition(index: Int,
       }
 
       val (dstNodesIndex, negsIndex) = MakeEdgeIndex.makeNegativeIndex(dstNodes, negs, dstIndex)
-      val dstFeats = model.getContext(dstNodes, negs)
-      context_x = MakeSparseBiFeature.makeFeatures_(dstIndex, contextDim, dstFeats)
+      context_x = if (GraphUnsafeBatch.building) {
+        val ordered = new Array[Long](dstIndex.size())
+        val it = dstIndex.long2IntEntrySet().fastIterator()
+        while (it.hasNext) { val e = it.next(); ordered(e.getIntValue) = e.getLongKey }
+        GraphUnsafeBatch.context(model, ordered, contextDim)
+      } else {
+        val dstFeats = model.getContext(dstNodes, negs, contextDim)
+        MakeSparseBiFeature.makeFeatures_(dstIndex, contextDim, dstFeats)
+      }
       params.put("dsts", dstNodesIndex)
       params.put("context_x", context_x)
       params.put("negatives", negsIndex)

@@ -7,9 +7,9 @@ import com.tencent.angel.pytorch.io.{DataLoaderUtils, IOFunctions}
 import com.tencent.angel.pytorch.params._
 import com.tencent.angel.pytorch.torch.TorchModel
 import com.tencent.angel.spark.context.PSContext
-import com.tencent.angel.graph.utils.params._
+import com.tencent.angel.spark.ml.graph.utils.params._
 import com.tencent.angel.pytorch.utils.Constants
-import com.tencent.angel.graph.utils.GraphIO
+import com.tencent.angel.spark.ml.graph.utils.GraphIO
 import org.apache.spark.SparkContext
 import org.apache.spark.rdd.RDD
 import com.tencent.angel.spark.ml.util.LogUtils

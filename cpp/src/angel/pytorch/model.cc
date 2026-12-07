@@ -1,23 +1,3 @@
-/*
- * Tencent is pleased to support the open source community by making Angel
- * available.
- *
- * Copyright (C) 2017-2018 THL A29 Limited, a Tencent company. All rights
- * reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License"); you may not
- * use this file except in compliance with the License. You may obtain a copy of
- * the License at
- *
- * https://opensource.org/licenses/Apache-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
- * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
- * License for the specific language governing permissions and limitations under
- * the License.
- *
- */
 //
 // Created by leleyu on 2019-06-13.
 //
@@ -33,9 +13,12 @@ int TorchModel::get_parameters_total_size() {
   //auto iter and get all the parameters in the module struct and sub-module struct
   for (auto const &p: module_.parameters())
     size += p.numel();
+
 #else
+
   for (auto const &t: this->get_parameters())
     size += t.numel();
+
 #endif
 
   return size;
@@ -47,15 +30,19 @@ std::vector<at::Tensor> TorchModel::get_parameters() {
   //auto iter and get all the parameters in the module struct and sub-module struct
   for (auto const &p: module_.parameters())
     tensors.push_back(p.view({-1}));
+
 #else
   //this may not work for multi-nested modules
   // for (auto const &m: module_.get_modules())     
   //     for (auto const &p: m.get_parameters())
   //       ...........
+
   // for (auto const &it: module_.get_parameters())
   //    ...........
-  // get all the tensors by a iter
+
+  //get all the tensors by a iter
   geten_module_iters(module_, tensors);
+
 #endif
 
   return tensors;
@@ -151,6 +138,23 @@ void TorchModel::zero_grad() {
 #endif
 }
 
+void TorchModel::clip_gradients(float max_norm) {
+#ifdef LIBTORCH_VERSION_LATEST
+  std::vector<at::Tensor> parameters;
+  for (auto const &p : module_.parameters()) {
+      if (p.requires_grad()) {
+          parameters.push_back(p);
+      }
+  }
+#else
+  auto parameters = this->get_parameters();
+#endif
+
+  if (parameters.size() > 0) {
+      torch::nn::utils::clip_grad_norm_(parameters, max_norm);
+  }
+}
+
 void TorchModel::set_parameter(const std::string &key, const torch::jit::IValue &value) {
   if (value.isTensor()) {
     module_.get_parameter(key).set_data(value.toTensor());
@@ -199,5 +203,62 @@ void TorchModel::save_module(std::vector<torch::jit::IValue> parameters,
 void TorchModel::save(const std::string &path) {
   module_.save(path);
 }
+
+std::vector<int> TorchModel::get_parameters_index_by_name(const std::string &name) {
+  std::vector<int> params;
+  int start_index = 0;
+  int end_index = 0;
+  int parameter_count = 0;
+  int total_elements = 0;
+
+  auto named_params = module_.named_parameters();
+
+  int current_index = 0;
+  bool found_module = false;
+
+  for (auto const &[param_name, param] : named_params) {
+
+    // 检查参数是否属于指定模块
+    bool belongs_to_module = false;
+
+    if (name == "root") {
+      // 根模块的参数没有前缀
+      belongs_to_module = (param_name.find('.') == std::string::npos);
+    } else {
+      // 检查参数名称是否以模块名开头
+      belongs_to_module = (param_name.find(name + ".") == 0);
+    }
+
+    if (belongs_to_module) {
+      if (!found_module) {
+        start_index = current_index;
+        found_module = true;
+      }
+
+      parameter_count++;
+      total_elements += param.numel();
+    }
+
+    current_index += param.numel();
+
+    if (found_module && !belongs_to_module) {
+      // 已经找到模块的所有参数，遇到不属于该模块的参数时结束
+      end_index = current_index - param.numel();
+      break;
+    }
+  }
+
+  if (found_module && end_index == 0) {
+    // 如果模块参数在最后，设置结束索引
+    end_index = current_index;
+  }
+  params.push_back(start_index);
+  params.push_back(end_index);
+  params.push_back(parameter_count);
+  params.push_back(total_elements);
+
+  return params;
+}
+
 
 } // namespace angel

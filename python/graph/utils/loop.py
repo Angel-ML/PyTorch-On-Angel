@@ -68,7 +68,7 @@ def add_remaining_self_loops(edge_index, edge_weight, fill_value=1, num_nodes=No
     row, col = edge_index[0], edge_index[1]
 
     mask = row != col
-    inv_mask = 1 - mask
+    inv_mask = ~mask
     loop_weight = torch.full(
         (num_nodes,),
         fill_value,

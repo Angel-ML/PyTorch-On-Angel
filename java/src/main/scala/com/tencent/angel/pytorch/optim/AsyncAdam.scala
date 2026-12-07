@@ -52,7 +52,7 @@ class AsyncAdam(eta: Double, decay: Double = 0.0, gamma: Double = 0.99, beta: Do
 
   override def asyncUpdate(matrix: PSMatrix, nodeIds: Array[Long], grads: Array[IElement]): Future[VoidResult] = {
     val floats = Array[Float](getCurrentEta.toFloat, gamma.toFloat, beta.toFloat, getEpsilon)
-    val ints = Array[Int](getCurrentStep, getType)
+    val ints = Array[Int](getCurrentStep, 2)
     val func = new UniversalEmbeddingUpdate(new UniversalEmbeddingUpdateParam(matrix.id, nodeIds, grads, floats, ints))
     matrix.psfUpdate(func)
   }
@@ -67,4 +67,8 @@ class AsyncAdam(eta: Double, decay: Double = 0.0, gamma: Double = 0.99, beta: Do
   override def getGamma: Float = gamma.toFloat
 
   override def getEpsilon: Float = 1.0E-8f
+
+  override def getIntParams: Array[Int] = Array[Int](getCurrentStep, getType)
+
+  override def getFloatsParams: Array[Float] = Array[Float](getCurrentEta.toFloat, getGamma, getBeta, getEpsilon)
 }

@@ -18,9 +18,10 @@ package com.tencent.angel.pytorch.graph.gcn
 
 import java.util.{HashMap => JHashMap, Map => JMap}
 
-import com.tencent.angel.ml.math2.vector.Vector
 import com.tencent.angel.pytorch.optim.AsyncOptim
 import com.tencent.angel.pytorch.torch.TorchModel
+import com.tencent.angel.pytorch.optim.UnsafePSOps
+import com.tencent.angel.pytorch.unsafe.{GNNUnsafeParams, OneDimFloatArray}
 import it.unimi.dsi.fastutil.longs.{Long2IntOpenHashMap, LongArrayList, LongOpenHashSet}
 
 class GCNPartition(index: Int,
@@ -47,7 +48,7 @@ class GCNPartition(index: Int,
                  optim: AsyncOptim,
                  numSample: Int,
                  fieldNum: Int,
-                 fieldMultiHot: Boolean): (Double, Long, Int) = {
+                 fieldMultiHot: Boolean): (Double, Long, Int) = model.withWeightsGradAccumulation(optim) {
 
     val batchIterator = trainIdx.zip(trainLabels).sliding(batchSize, batchSize)
     var lossSum = 0.0
@@ -57,7 +58,7 @@ class GCNPartition(index: Int,
     val torch = TorchModel.get()
     var numStep = 0
 
-    val pairs = new Iterator[Array[(Float, Float)]] with Serializable {
+    val pairs = try { new Iterator[Array[(Float, Float)]] with Serializable {
       override def hasNext: Boolean = {
         batchIterator.hasNext
       }
@@ -70,9 +71,7 @@ class GCNPartition(index: Int,
         numStep += 1
         output._1.zip(output._2)
       }
-    }.flatMap(p =>p).toArray
-
-    TorchModel.put(torch) // return torch for next epoch
+    }.flatMap(p =>p).toArray } finally TorchModel.put(torch)
     (lossSum, numRight, numStep)
   }
 
@@ -84,7 +83,7 @@ class GCNPartition(index: Int,
                  numSample: Int,
                  isSharedSamples: Boolean,
                  fieldNum: Int,
-                 fieldMultiHot: Boolean): (Double, Long, Int, Array[(Float, Float)]) = {
+                 fieldMultiHot: Boolean): (Double, Long, Int, Array[(Float, Float)]) = model.withWeightsGradAccumulation(optim) {
 
     val batchIterator = trainIdx.zip(trainLabels).sliding(batchSize, batchSize)
     var lossSum = 0.0
@@ -94,7 +93,7 @@ class GCNPartition(index: Int,
     val torch = TorchModel.get()
     var numStep = 0
 
-    val pairs = new Iterator[Array[(Float, Float)]] with Serializable {
+    val pairs = try { new Iterator[Array[(Float, Float)]] with Serializable {
       override def hasNext: Boolean = {
         batchIterator.hasNext
       }
@@ -107,9 +106,7 @@ class GCNPartition(index: Int,
         numStep += 1
         output._1.zip(output._2)
       }
-    }.flatMap(p =>p).toArray
-
-    TorchModel.put(torch) // return torch for next epoch
+    }.flatMap(p =>p).toArray } finally TorchModel.put(torch)
     (lossSum, numRight, numStep, pairs)
   }
 
@@ -125,29 +122,58 @@ class GCNPartition(index: Int,
 
     val targets = batchIdx.flatMap(_._2)
 
-    var weights = model.readWeights()
+    if (GraphUnsafeBatch.enabled &&
+        (isSharedSamples || (getClass != classOf[GCNPartition] && getClass != classOf[GATPartition]))) {
+      return GraphUnsafeBatch.train(model, torch, fieldNum > 0, optim, isSharedSamples, targets) {
+        makeParams(batchIdx.map(_._1), numSample, featureDim, model, true, fieldNum, fieldMultiHot)
+      }
+    }
+
+    // Preserve the specialized direct feature builder for ordinary GCN/GAT batches.
+    val v3Eligible = getClass == classOf[GCNPartition] || getClass == classOf[GATPartition]
+    if (UnsafePSOps.enabled && UnsafeV3Batch.directEnabled && !isSharedSamples && v3Eligible) {
+      val gp = UnsafeV3Batch.borrow()
+      try {
+        UnsafeV3Batch.debugLog(s"[GCNDBG] V3 path batch=${batchIdx.length} fieldNum=$fieldNum")
+        val v3 = makeParamsV3(batchIdx.map(f => f._1), numSample, featureDim, model,
+          fieldNum, fieldMultiHot, gp, targets)
+        StageTimer.markBatch()
+        val loss = StageTimer.time("jni") {
+          torch.gcnBackwardV3(gp.getStructAddress, fieldNum > 0)
+        }
+        StageTimer.time("wUpdate") { model.stepUnsafe(v3.weights, optim) }
+        if (fieldNum > 0 && v3.uFeats != null && v3.posU != null) {
+          StageTimer.time("eUpdate") {
+            val sparse = model.asInstanceOf[SparseGNNPSModel]
+            val ids = FeatureCompat.scaleSparseGradients(v3.uFeats, v3.uCoefficients, v3.posU, sparse.embeddingSize)
+            if (ids.nonEmpty) sparse.updateEmbeddingUnsafe(ids, v3.posU, optim)
+          }
+        }
+        return (loss.toDouble, (new Array[Float](0), new Array[Float](0)))
+      } finally {
+        gp.resetForReuse()
+      }
+    }
+
     val params = makeParams(batchIdx.map(f => f._1), numSample, featureDim, model, true, fieldNum, fieldMultiHot)
+    // The heap backward writes sparse feature gradients over its input tensor.
+    val originalX = if (isSharedSamples && fieldNum > 0) params.get("x").asInstanceOf[Array[Float]].clone() else null
     params.put("targets", targets)
-    params.put("weights", weights)
-
+    params.put("weights", model.readWeights())
     val loss = torch.gcnBackward(params, fieldNum > 0)
-    model.step(weights, optim)
-
-    // update grad for embedding of sparse
+    model.step(params.get("weights").asInstanceOf[Array[Float]], optim)
     if (fieldNum > 0) {
-      //check if the grad really replaced the pulledUEmbedding
-      val pulledEmbedding = params.get("pulledEmbedding").asInstanceOf[Array[Vector]]
-      val feats = params.get("feats").asInstanceOf[Array[Int]]
-      val embeddingInput = params.get("x").asInstanceOf[Array[Float]]
-      val embeddingDim = pulledEmbedding.length
-      makeEmbeddingGrad(embeddingInput, pulledEmbedding, feats, embeddingDim)
-      model.asInstanceOf[SparseGNNPSModel].updateEmbedding(pulledEmbedding, optim)
+      val sparse = model.asInstanceOf[SparseGNNPSModel]
+      val input = FeatureCompat.SparseGradient(params.get("feats").asInstanceOf[Array[Int]],
+        params.get("__unsafe_x_coefficients").asInstanceOf[Array[Float]], params.get("x").asInstanceOf[Array[Float]])
+      val grads = FeatureCompat.sparseEmbeddingGradients(sparse.embeddingSize, input)
+      if (grads.head.getSize > 0) sparse.updateEmbedding(grads, optim)
     }
 
     val output = if (isSharedSamples) {
-      weights = model.readWeights()
-      params.remove("weights")
-      params.put("weights", weights)
+      if (originalX != null) params.put("x", originalX)
+      params.remove("targets")
+      params.put("weights", model.readWeights())
       predictBatch(params, targets, torch)
     } else {
       (new Array[Float](0), new Array[Float](0))
@@ -168,21 +194,18 @@ class GCNPartition(index: Int,
 
     val zips = if (isTest) testIdx.zip(testLabels) else trainIdx.zip(trainLabels)
     val batchIterator = zips.sliding(batchSize, batchSize)
-    val weights = model.readWeights()
-
     TorchModel.setPath(torchModelPath)
     val torch = TorchModel.get()
 
-    new Iterator[(Array[Float], Array[Float])] with Serializable {
-      override def hasNext: Boolean = {
-        if (!batchIterator.hasNext)
-          TorchModel.put(torch)
-        batchIterator.hasNext
-      }
+    GraphUnsafeBatch.inferenceIterator(model)(TorchModel.put(torch)) {
+      val weights = if (GraphUnsafeBatch.enabled) null else model.readWeights()
+      new Iterator[(Array[Float], Array[Float])] with Serializable {
+        override def hasNext: Boolean = batchIterator.hasNext
 
-      override def next: (Array[Float], Array[Float]) = {
-        val batch = batchIterator.next()
-        predictBatch(batch, model, featureDim, numSample, weights, torch, fieldNum, fieldMultiHot)
+        override def next: (Array[Float], Array[Float]) = {
+          val batch = batchIterator.next()
+          predictBatch(batch, model, featureDim, numSample, weights, torch, fieldNum, fieldMultiHot)
+        }
       }
     }
   }
@@ -196,9 +219,15 @@ class GCNPartition(index: Int,
                    fieldNum: Int,
                    fieldMultiHot: Boolean): (Array[Float], Array[Float]) = {
     val targets = batchIdx.flatMap(f => f._2)
-    val params = makeParams(batchIdx.map(f => f._1), numSample, featureDim, model, false, fieldNum, fieldMultiHot)
-    params.put("weights", weights)
-    val outputs = torch.gcnPredict(params)
+    val outputs = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, "predict_", fieldNum > 0) {
+        makeParams(batchIdx.map(_._1), numSample, featureDim, model, false, fieldNum, fieldMultiHot)
+      }
+    } else {
+      val params = makeParams(batchIdx.map(_._1), numSample, featureDim, model, false, fieldNum, fieldMultiHot)
+      params.put("weights", weights)
+      torch.gcnPredict(params)
+    }
     outputs match {
       case f: Array[Float] => (targets, f)
       case l: Array[Long] => (targets, l.map(x => x.toFloat))
@@ -226,15 +255,13 @@ class GCNPartition(index: Int,
                 fieldNum: Int,
                 fieldMultiHot: Boolean): Iterator[(Long, String, String)] = {
 
-    val weights = model.readWeights()
     TorchModel.setPath(torchModelPath)
     val torch = TorchModel.get()
+    GraphUnsafeBatch.inferenceIterator(model)(TorchModel.put(torch)) {
+    val weights = if (GraphUnsafeBatch.enabled) null else model.readWeights()
     val batchIterator = keys.indices.sliding(batchSize, batchSize)
     val keysIterator = new Iterator[Array[(Long, String, String)]] with Serializable {
-      override def hasNext: Boolean = {
-        if (!batchIterator.hasNext) TorchModel.put(torch)
-        batchIterator.hasNext
-      }
+      override def hasNext: Boolean = batchIterator.hasNext
 
       override def next: Array[(Long, String, String)] = {
         val batch = batchIterator.next().toArray
@@ -262,6 +289,7 @@ class GCNPartition(index: Int,
     } else {
       keysIterator.flatMap(f => f.iterator)
     }
+    }
   }
 
   def genLabelsBatch(batchIdx: Array[Int],
@@ -275,9 +303,15 @@ class GCNPartition(index: Int,
                      fieldMultiHot: Boolean): Iterator[(Long, String, String)] = {
 
     val batchIds = batchIdx.map(idx => keys(idx))
-    val params = makeParams(batchIdx, numSample, featureDim, model, false, fieldNum, fieldMultiHot)
-    params.put("weights", weights)
-    val outputs = torch.gcnForward(params)
+    val outputs = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, "forward_", fieldNum > 0) {
+        makeParams(batchIdx, numSample, featureDim, model, false, fieldNum, fieldMultiHot)
+      }.asInstanceOf[Array[Float]]
+    } else {
+      val params = makeParams(batchIdx, numSample, featureDim, model, false, fieldNum, fieldMultiHot)
+      params.put("weights", weights)
+      torch.gcnForward(params)
+    }
     assert(outputs.length % batchIds.length == 0)
     val numLabels = outputs.length / batchIds.length
     outputs.sliding(numLabels, numLabels)
@@ -303,9 +337,15 @@ class GCNPartition(index: Int,
                                multiLabelsNum: Int,
                                fieldNum: Int,
                                fieldMultiHot: Boolean): Iterator[(Long, String, String)] = {
-    val params = makeParams(nodes, featureDim, model, fieldNum, fieldMultiHot)
-    params.put("weights", weights)
-    val outputs = torch.gcnForward(params)
+    val outputs = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, "forward_", fieldNum > 0) {
+        makeParams(nodes, featureDim, model, fieldNum, fieldMultiHot)
+      }.asInstanceOf[Array[Float]]
+    } else {
+      val params = makeParams(nodes, featureDim, model, fieldNum, fieldMultiHot)
+      params.put("weights", weights)
+      torch.gcnForward(params)
+    }
     assert(outputs.length % nodes.length == 0)
     val numLabels = outputs.length / nodes.length
     outputs.sliding(numLabels, numLabels)
@@ -331,15 +371,13 @@ class GCNPartition(index: Int,
                                   parseAloneNodes: Boolean = true,
                                   fieldNum: Int,
                                   fieldMultiHot: Boolean): Iterator[(Long, String, String, String)] = {
-    val weights = model.readWeights()
     TorchModel.setPath(torchModelPath)
     val torch = TorchModel.get()
+    GraphUnsafeBatch.inferenceIterator(model)(TorchModel.put(torch)) {
+    val weights = if (GraphUnsafeBatch.enabled) null else model.readWeights()
     val batchIterator = keys.indices.sliding(batchSize, batchSize)
     val keysIterator = new Iterator[Array[(Long, String, String, String)]] with Serializable {
-      override def hasNext: Boolean = {
-        if (!batchIterator.hasNext) TorchModel.put(torch)
-        batchIterator.hasNext
-      }
+      override def hasNext: Boolean = batchIterator.hasNext
 
       override def next: Array[(Long, String, String, String)] = {
         val batch = batchIterator.next().toArray
@@ -367,6 +405,7 @@ class GCNPartition(index: Int,
     } else {
       keysIterator.flatMap(f => f.iterator)
     }
+    }
   }
 
   def genLabelsEmbeddingBatch(batchIdx: Array[Int],
@@ -379,12 +418,21 @@ class GCNPartition(index: Int,
                               fieldNum: Int,
                               fieldMultiHot: Boolean): Iterator[(Long, String, String, String)] = {
     val batchIds = batchIdx.map(idx => keys(idx))
-    var params = makeParams(batchIdx, numSample, featureDim, model, false, fieldNum, fieldMultiHot)
-    params.put("weights", weights)
-    val embedding = torch.gcnEmbedding(params)
+    val embedding = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, "embedding_", fieldNum > 0) {
+        makeParams(batchIdx, numSample, featureDim, model, false, fieldNum, fieldMultiHot)
+      }.asInstanceOf[Array[Float]]
+    } else {
+      val params = makeParams(batchIdx, numSample, featureDim, model, false, fieldNum, fieldMultiHot)
+      params.put("weights", weights)
+      torch.gcnEmbedding(params)
+    }
     assert(embedding.length % batchIds.length == 0)
-    params = makeParams(embedding, batchIds.length, weights)
-    val outputs = torch.gcnPred(params)
+    val outputs = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, "embedding_predict_", false) {
+        makeParams(embedding, batchIds.length, weights)
+      }.asInstanceOf[Array[Float]]
+    } else torch.gcnPred(makeParams(embedding, batchIds.length, weights))
     assert(outputs.length % batchIds.length == 0)
     val numLabels = outputs.length / batchIds.length
     val outputDim = embedding.length / batchIdx.length
@@ -421,9 +469,7 @@ class GCNPartition(index: Int,
       index.put(keys(idx), index.size())
     }
 
-    val (first, second) = MakeEdgeIndex.makeEdgeIndex(batchIdx,
-      keys, indptr, neighbors, srcs, dsts,
-      batchKeys, index, numSample, model, useSecondOrder)
+    val (first, second) = sampleEdges(batchIdx, numSample, model, srcs, dsts, batchKeys, index)
 
     val params = new JHashMap[String, Object]()
     val (x, batchIds, fieldIds)  = MakeSparseBiFeature.makeFeatures(index, featureDim, model, -1, params, fieldNum, fieldMultiHot)
@@ -440,6 +486,71 @@ class GCNPartition(index: Int,
     params
   }
 
+  protected def sampleEdges(batchIdx: Array[Int], numSample: Int, model: GNNPSModel,
+                            srcs: LongArrayList, dsts: LongArrayList, batchKeys: LongOpenHashSet,
+                            index: Long2IntOpenHashMap): (Array[Long], Array[Long]) =
+    MakeEdgeIndex.makeEdgeIndex(batchIdx, keys, indptr, neighbors, srcs, dsts,
+      batchKeys, index, numSample, model, useSecondOrder)
+
+  /**
+   * Off-heap variant of [[makeParams]] for the single-graph path.
+   *
+   * Same request shape as the heap version, but every value is written straight
+   * into `gp` so `gcnBackwardV3` can consume it by address. The keys match what
+   * `gcn_add_parameters_v3` looks for on this path:
+   * `x` / `feature_dim` / `embedding_dim` / `batch_size` /
+   * `first_edge_index` / `second_edge_index` / `targets` / `weights`.
+   */
+  def makeParamsV3(batchIdx: Array[Int],
+                   numSample: Int,
+                   featureDim: Int,
+                   model: GNNPSModel,
+                   fieldNum: Int,
+                   fieldMultiHot: Boolean,
+                   gp: GNNUnsafeParams,
+                   targets: Array[Float]): V3TrainBatch = {
+    val batchKeys = new LongOpenHashSet()
+    val index = new Long2IntOpenHashMap()
+    val srcs = new LongArrayList()
+    val dsts = new LongArrayList()
+
+    for (idx <- batchIdx) {
+      batchKeys.add(keys(idx))
+      index.put(keys(idx), index.size())
+    }
+
+    val (first, second) = StageTimer.time("sample") {
+      sampleEdges(batchIdx, numSample, model, srcs, dsts, batchKeys, index)
+    }
+
+    def putLongs(name: String, values: Array[Long]): Unit = {
+      if (values != null && values.length > 0) {
+        val arr = gp.getOrCreateOneDimLongArray(name, values.length)
+        arr.bulkPut(0, values, 0, values.length)
+      }
+    }
+    putLongs("first_edge_index", first)
+    if (useSecondOrder) putLongs("second_edge_index", second)
+
+    val (x, _, _, feats, coefficients) = UnsafeFeatureBuilder.makeFeaturesV3(index, featureDim, model,
+      -1, gp, fieldNum, fieldMultiHot, "x", "batch_ids", "field_ids", "xFeats",
+      "embedding_dim")
+
+    gp.getOrCreateIntValue("batch_size", batchIdx.length)
+    gp.getOrCreateIntValue("feature_dim", featureDim)
+
+    if (targets != null && targets.length > 0) {
+      val t = gp.getOrCreateOneDimFloatArray("targets", targets.length)
+      t.bulkPut(0, targets, 0, targets.length)
+    }
+
+    val weights = gp.getOrCreateOneDimFloatArray("weights", model.weightSize)
+    StageTimer.time("weight") { model.readWeightsUnsafe(weights) }
+
+    StageTimer.time("build") { gp.build() }
+    V3TrainBatch(gp, weights, x, null, feats, null, uCoefficients = coefficients)
+  }
+
   def makeParams(embedding: Array[Float],
                  batchSize: Int,
                  weights: Array[Float]): JMap[String, Object] = {
@@ -447,6 +558,7 @@ class GCNPartition(index: Int,
     val params = new JHashMap[String, Object]()
     params.put("embedding", embedding)
     params.put("weights", weights)
+    if (GraphUnsafeBatch.enabled) params.put("batch_size", Int.box(batchSize))
     params.put("hidden_dim", new Integer(hiddenDim))
     params.put("feature_dim", new Integer(0))
     params
@@ -460,12 +572,21 @@ class GCNPartition(index: Int,
                                         multiLabelsNum: Int,
                                         fieldNum: Int,
                                         fieldMultiHot: Boolean): Iterator[(Long, String, String, String)] = {
-    var params = makeParams(nodes, featureDim, model, fieldNum, fieldMultiHot)
-    params.put("weights", weights)
-    val embedding = torch.gcnEmbedding(params)
+    val embedding = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, "embedding_", fieldNum > 0) {
+        makeParams(nodes, featureDim, model, fieldNum, fieldMultiHot)
+      }.asInstanceOf[Array[Float]]
+    } else {
+      val params = makeParams(nodes, featureDim, model, fieldNum, fieldMultiHot)
+      params.put("weights", weights)
+      torch.gcnEmbedding(params)
+    }
     assert(embedding.length % nodes.length == 0)
-    params = makeParams(embedding, nodes.length, weights)
-    val outputs = torch.gcnPred(params)
+    val outputs = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, "embedding_predict_", false) {
+        makeParams(embedding, nodes.length, weights)
+      }.asInstanceOf[Array[Float]]
+    } else torch.gcnPred(makeParams(embedding, nodes.length, weights))
     assert(outputs.length % nodes.length == 0)
     val numLabels = outputs.length / nodes.length
     val outputDim = embedding.length / nodes.length

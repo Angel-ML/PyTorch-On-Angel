@@ -48,7 +48,7 @@ class IGMCPartition(index: Int,
                  optim: AsyncOptim,
                  numSample: Int,
                  graphType: Int,
-                 isSharedSamples: Boolean): (Double, Long, Int, Array[(Float, Float)]) = {
+                 isSharedSamples: Boolean): (Double, Long, Int, Array[(Float, Float)]) = model.withWeightsGradAccumulation(optim) {
     val batchIterator = userTrainIdx.zip(userTrainLabels).sliding(batchSize, batchSize)
     var lossSum = 0.0
 
@@ -56,7 +56,7 @@ class IGMCPartition(index: Int,
     val torch = TorchModel.get()
     var numStep = 0
 
-    val pairs = new Iterator[Array[(Float, Float)]] with Serializable {
+    val pairs = try { new Iterator[Array[(Float, Float)]] with Serializable {
       override def hasNext: Boolean = {
         batchIterator.hasNext
       }
@@ -68,9 +68,7 @@ class IGMCPartition(index: Int,
         numStep += 1
         output._1.zip(output._2)
       }
-    }.flatMap(p => p).toArray
-
-    TorchModel.put(torch)
+    }.flatMap(p => p).toArray } finally TorchModel.put(torch)
     (lossSum, keys.length, numStep, pairs)
   }
 
@@ -89,6 +87,12 @@ class IGMCPartition(index: Int,
     for ((_, label) <- batchIdx) {
       targets(k) = label.toFloat
       k += 1
+    }
+
+    if (GraphUnsafeBatch.enabled) {
+      return GraphUnsafeBatch.train(model, torch, false, optim, isSharedSamples, targets) {
+        makeParams(batchIdx.map(_._1), numSample, userFeatureDim, itemFeatureDim, model, graphType, true)
+      }
     }
 
     val params = makeParams(batchIdx.map(_._1), numSample, userFeatureDim, itemFeatureDim, model, graphType, true)
@@ -130,23 +134,20 @@ class IGMCPartition(index: Int,
                    numSample: Int,
                    isTest: Boolean): Iterator[(Array[Float], Array[Float])] = {
 
-    val zips = if (isTest) userTestIdx.zip(userTestLabels) else userTrainIdx.zip(userTrainLabels)
-    val batchIterator = zips.sliding(batchSize, batchSize)
-    val weights = model.readWeights()
-
     TorchModel.setPath(torchModelPath)
     val torch = TorchModel.get()
 
-    new Iterator[(Array[Float], Array[Float])] with Serializable {
-      override def hasNext: Boolean = {
-        if (!batchIterator.hasNext)
-          TorchModel.put(torch)
-        batchIterator.hasNext
-      }
+    GraphUnsafeBatch.inferenceIterator(model)(TorchModel.put(torch)) {
+      val zips = if (isTest) userTestIdx.zip(userTestLabels) else userTrainIdx.zip(userTrainLabels)
+      val batchIterator = zips.sliding(batchSize, batchSize)
+      val weights = if (GraphUnsafeBatch.enabled) null else model.readWeights()
+      new Iterator[(Array[Float], Array[Float])] with Serializable {
+        override def hasNext: Boolean = batchIterator.hasNext
 
-      override def next: (Array[Float], Array[Float]) = {
-        val batch = batchIterator.next()
-        predictBatch(batch, model, userFeatureDim, itemFeatureDim, numSample, weights, torch)
+        override def next: (Array[Float], Array[Float]) = {
+          val batch = batchIterator.next()
+          predictBatch(batch, model, userFeatureDim, itemFeatureDim, numSample, weights, torch)
+        }
       }
     }
   }
@@ -159,9 +160,15 @@ class IGMCPartition(index: Int,
                    weights: Array[Float],
                    torch: TorchModel): (Array[Float], Array[Float]) = {
     val targets = batchIdx.map(f => f._2.toFloat)
-    val params = makeParams(batchIdx.map(f => f._1), numSample, userFeatureDim, itemFeatureDim, model, 0, false)
-    params.put("weights", weights)
-    val outputs = torch.gcnPredict(params)
+    val outputs = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, "predict_", false) {
+        makeParams(batchIdx.map(_._1), numSample, userFeatureDim, itemFeatureDim, model, 0, false)
+      }
+    } else {
+      val params = makeParams(batchIdx.map(_._1), numSample, userFeatureDim, itemFeatureDim, model, 0, false)
+      params.put("weights", weights)
+      torch.gcnPredict(params)
+    }
     outputs match {
       case f: Array[Float] => (targets, f)
       case l: Array[Long] => (targets, l.map(x => x.toFloat))
@@ -178,26 +185,26 @@ class IGMCPartition(index: Int,
                taskType: String,
                parseAloneNodes: Boolean = true): Iterator[(Long, Long, String, String)] = {
 
-    val weights = model.readWeights()
     TorchModel.setPath(torchModelPath)
     val torch = TorchModel.get()
-    val batchIterator = (userTrainIdx ++ userTestIdx)
-      .sliding(batchSize, batchSize)
-    val keysIterator = new Iterator[Array[(Long, Long, String, String)]] with Serializable {
-      override def hasNext: Boolean = {
-        if (!batchIterator.hasNext) TorchModel.put(torch)
-        batchIterator.hasNext
+
+    GraphUnsafeBatch.inferenceIterator(model)(TorchModel.put(torch)) {
+      val weights = if (GraphUnsafeBatch.enabled) null else model.readWeights()
+      val batchIterator = (userTrainIdx ++ userTestIdx)
+        .sliding(batchSize, batchSize)
+      val keysIterator = new Iterator[Array[(Long, Long, String, String)]] with Serializable {
+        override def hasNext: Boolean = batchIterator.hasNext
+
+        override def next: Array[(Long, Long, String, String)] = {
+          val batch = batchIterator.next()
+          val outputs = genLabelsBatch(batch, model, userFeatureDim, itemFeatureDim, numSample,
+            weights, torch, graphType, taskType)
+          outputs.toArray
+        }
       }
 
-      override def next: Array[(Long, Long, String, String)] = {
-        val batch = batchIterator.next()
-        val outputs = genLabelsBatch(batch, model, userFeatureDim, itemFeatureDim, numSample,
-          weights, torch, graphType, taskType)
-        outputs.toArray
-      }
+      keysIterator.flatMap(f => f.iterator)
     }
-
-    keysIterator.flatMap(f => f.iterator)
   }
 
   def genLabelsBatch(batchIdx: Array[(Int, Int)],
@@ -212,9 +219,16 @@ class IGMCPartition(index: Int,
 
 
     val batchIds = batchIdx.map(idx => (keys(idx._1), keysI(idx._2)))
-    val params = makeParams(batchIdx, numSample, userFeatureDim, itemFeatureDim, model, graphType, false)
-    params.put("weights", weights)
-    val outputs = torch.gcnPredict(params) match {
+    val result = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, "predict_", false) {
+        makeParams(batchIdx, numSample, userFeatureDim, itemFeatureDim, model, graphType, false)
+      }
+    } else {
+      val params = makeParams(batchIdx, numSample, userFeatureDim, itemFeatureDim, model, graphType, false)
+      params.put("weights", weights)
+      torch.gcnPredict(params)
+    }
+    val outputs = result match {
       case f: Array[Float] => f
       case f: Array[Long] => f.map(x => x.toFloat)
     }
@@ -249,26 +263,25 @@ class IGMCPartition(index: Int,
                    numPartitions: Int,
                    graphType: Int): Iterator[(Long, Long, String)] = {
 
-    val batchIterator = (userTrainIdx ++ userTestIdx).sliding(batchSize, batchSize)
-    val weights = model.readWeights()
     TorchModel.setPath(torchModelPath)
     val torch = TorchModel.get()
 
-    val keyIterator = new Iterator[Array[(Long, Long, String)]] with Serializable {
-      override def hasNext: Boolean = {
-        if (!batchIterator.hasNext) TorchModel.put(torch)
-        batchIterator.hasNext
+    GraphUnsafeBatch.inferenceIterator(model)(TorchModel.put(torch)) {
+      val batchIterator = (userTrainIdx ++ userTestIdx).sliding(batchSize, batchSize)
+      val weights = if (GraphUnsafeBatch.enabled) null else model.readWeights()
+      val keyIterator = new Iterator[Array[(Long, Long, String)]] with Serializable {
+        override def hasNext: Boolean = batchIterator.hasNext
+
+        override def next: Array[(Long, Long, String)] = {
+          val batch = batchIterator.next()
+          val output = genEmbeddingBatch(batch, model, userFeatureDim, itemFeatureDim,
+            numSample, weights, torch, graphType)
+          output.toArray
+        }
       }
 
-      override def next: Array[(Long, Long, String)] = {
-        val batch = batchIterator.next()
-        val output = genEmbeddingBatch(batch, model, userFeatureDim, itemFeatureDim,
-          numSample, weights, torch, graphType)
-        output.toArray
-      }
+      keyIterator.flatMap(f => f.iterator)
     }
-
-    keyIterator.flatMap(f => f.iterator)
   }
 
   def genEmbeddingBatch(batchIdx: Array[(Int, Int)],
@@ -281,10 +294,15 @@ class IGMCPartition(index: Int,
                         graphType: Int): Iterator[(Long, Long, String)] = {
 
     val batchIds = batchIdx.map(idx => (keys(idx._1), keysI(idx._2)))
-    val params = makeParams(batchIdx, numSample, userFeatureDim, itemFeatureDim, model, graphType, false)
-    params.put("weights", weights)
-
-    val outputs = torch.gcnEmbedding(params)
+    val outputs = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, "embedding_", false) {
+        makeParams(batchIdx, numSample, userFeatureDim, itemFeatureDim, model, graphType, false)
+      }.asInstanceOf[Array[Float]]
+    } else {
+      val params = makeParams(batchIdx, numSample, userFeatureDim, itemFeatureDim, model, graphType, false)
+      params.put("weights", weights)
+      torch.gcnEmbedding(params)
+    }
     assert(outputs.length % batchIds.length == 0)
     val numLabels = outputs.length / batchIds.length
 
@@ -360,25 +378,25 @@ class IGMCPartition(index: Int,
                          numPartitions: Int,
                          graphType: Int,
                          taskType: String): Iterator[(Long, Long, String, String)] = {
-    val weights = model.readWeights()
     TorchModel.setPath(torchModelPath)
     val torch = TorchModel.get()
-    val batchIterator = (userTrainIdx ++ userTestIdx).sliding(batchSize, batchSize)
-    val keysIterator = new Iterator[Array[(Long, Long, String, String)]] with Serializable {
-      override def hasNext: Boolean = {
-        if (!batchIterator.hasNext) TorchModel.put(torch)
-        batchIterator.hasNext
+
+    GraphUnsafeBatch.inferenceIterator(model)(TorchModel.put(torch)) {
+      val weights = if (GraphUnsafeBatch.enabled) null else model.readWeights()
+      val batchIterator = (userTrainIdx ++ userTestIdx).sliding(batchSize, batchSize)
+      val keysIterator = new Iterator[Array[(Long, Long, String, String)]] with Serializable {
+        override def hasNext: Boolean = batchIterator.hasNext
+
+        override def next: Array[(Long, Long, String, String)] = {
+          val batch = batchIterator.next()
+          val outputs = genLabelsEmbeddingBatch(batch, model, userFeatureDim, itemFeatureDim, numSample,
+            weights, torch, graphType, taskType)
+          outputs.toArray
+        }
       }
 
-      override def next: Array[(Long, Long, String, String)] = {
-        val batch = batchIterator.next()
-        val outputs = genLabelsEmbeddingBatch(batch, model, userFeatureDim, itemFeatureDim, numSample,
-          weights, torch, graphType, taskType)
-        outputs.toArray
-      }
+      keysIterator.flatMap(f => f.iterator)
     }
-
-    keysIterator.flatMap(f => f.iterator)
   }
 
   def genLabelsEmbeddingBatch(batchIdx: Array[(Int, Int)],
@@ -391,12 +409,23 @@ class IGMCPartition(index: Int,
                               graphType: Int,
                               taskType: String): Iterator[(Long, Long, String, String)] = {
     val batchIds = batchIdx.map(idx => (keys(idx._1), keysI(idx._2)))
-    var params = makeParams(batchIdx, numSample, userFeatureDim, itemFeatureDim, model, graphType, false)
-    params.put("weights", weights)
-    val embedding = torch.gcnEmbedding(params)
+    val embedding = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, "embedding_", false) {
+        makeParams(batchIdx, numSample, userFeatureDim, itemFeatureDim, model, graphType, false)
+      }.asInstanceOf[Array[Float]]
+    } else {
+      val params = makeParams(batchIdx, numSample, userFeatureDim, itemFeatureDim, model, graphType, false)
+      params.put("weights", weights)
+      torch.gcnEmbedding(params)
+    }
     assert(embedding.length % batchIds.length == 0)
-    params = makeParams(embedding, batchIds.length, weights)
-    val outputs = torch.gcnPred(params)
+    val outputs = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, "embedding_predict_", false) {
+        val params = makeParams(embedding, batchIds.length, weights)
+        params.put("batch_size", Int.box(batchIds.length))
+        params
+      }.asInstanceOf[Array[Float]]
+    } else torch.gcnPred(makeParams(embedding, batchIds.length, weights))
     assert(outputs.length % batchIds.length == 0)
     val numLabels = outputs.length / batchIds.length
     val outputDim = embedding.length / batchIdx.length

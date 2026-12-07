@@ -1,23 +1,3 @@
-/*
- * Tencent is pleased to support the open source community by making Angel
- * available.
- *
- * Copyright (C) 2017-2018 THL A29 Limited, a Tencent company. All rights
- * reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License"); you may not
- * use this file except in compliance with the License. You may obtain a copy of
- * the License at
- *
- * https://opensource.org/licenses/Apache-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
- * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
- * License for the specific language governing permissions and limitations under
- * the License.
- *
- */
 //
 // Created by leleyu on 2019-06-10.
 //
@@ -30,6 +10,12 @@ int jni_integer_int(JNIEnv *env, jobject integer) {
   jclass Integer = env->FindClass("java/lang/Integer");
   jmethodID Integer_intValue = env->GetMethodID(Integer, "intValue", "()I");
   return env->CallIntMethod(integer, Integer_intValue);
+}
+
+float jni_float_float(JNIEnv *env, jobject float_obj) {
+  jclass Float = env->FindClass("java/lang/Float");
+  jmethodID Float_floatValue = env->GetMethodID(Float, "floatValue", "()F");
+  return env->CallFloatMethod(float_obj, Float_floatValue);
 }
 
 int jni_map_size(JNIEnv *env, jobject map) {
@@ -60,6 +46,22 @@ int jni_map_get_int(JNIEnv *env, jobject map, jobject key) {
 
 int jni_map_get_int(JNIEnv *env, jobject map, const std::string& key) {
   return jni_map_get_int(env, map, env->NewStringUTF(key.data()));
+}
+
+float jni_map_get_float(JNIEnv *env, jobject map, jobject key) {
+  if (jni_map_contain(env, map, key)) {
+    jobject value = jni_map_get(env, map, key);
+    if (value == nullptr) {
+      return 0.0f;
+    }
+    return jni_float_float(env, value);
+  } else {
+    return 0.0f;
+  }
+}
+
+float jni_map_get_float(JNIEnv *env, jobject map, const std::string& key) {
+  return jni_map_get_float(env, map, env->NewStringUTF(key.data()));
 }
 
 jobject jni_map_new(JNIEnv *env) {
@@ -96,4 +98,4 @@ bool jni_map_contain(JNIEnv *env, jobject map, jobject key) {
   return env->CallBooleanMethod(map, Map_containsKey, key);
 }
 
-} // namespace angel
+}

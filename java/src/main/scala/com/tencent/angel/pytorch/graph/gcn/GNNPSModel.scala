@@ -65,13 +65,17 @@ class GNNPSModel(graph: PSMatrix,
 
   // this method will not return keys that do not exist on servers
   def readLabels2(keys: Array[Long]): LongFloatVector = {
-    import com.tencent.angel.graph.psf.gcn.{GetLabels, GetLabelsResult}
+    import com.tencent.angel.spark.ml.psf.gcn.{GetLabels, GetLabelsResult}
+    require(keys != null, "Label keys must not be null")
+    if (keys.isEmpty) return VFactory.sparseLongKeyFloatVector(if (labels == null) 0L else labels.dimension)
     val func = new GetLabels(labels.poolId, keys.clone())
     labels.psfGet(func).asInstanceOf[GetLabelsResult].getVector
   }
 
   def readTestLabels(keys: Array[Long]): LongFloatVector = {
-    import com.tencent.angel.graph.psf.gcn.{GetLabels, GetLabelsResult}
+    import com.tencent.angel.spark.ml.psf.gcn.{GetLabels, GetLabelsResult}
+    require(keys != null, "Label keys must not be null")
+    if (keys.isEmpty) return VFactory.sparseLongKeyFloatVector(if (testLabels == null) 0L else testLabels.dimension)
     val func = new GetLabels(testLabels.poolId, keys.clone())
     testLabels.psfGet(func).asInstanceOf[GetLabelsResult].getVector
   }
@@ -88,18 +92,53 @@ class GNNPSModel(graph: PSMatrix,
   def nnzTestLabels(): Long =
     testLabels.psfGet(new Size(testLabels.poolId, testLabels.id)).asInstanceOf[ScalarAggrResult].getResult.toLong
 
+  def readWeightsUnsafe(output: com.tencent.angel.pytorch.unsafe.OneDimFloatArray): Int =
+    if (com.tencent.angel.pytorch.optim.UnsafePSOps.enabled)
+      com.tencent.angel.pytorch.optim.UnsafePSOps.pull(weights, output)
+    else if (com.tencent.angel.pytorch.optim.InternalPSOps.enabled)
+      com.tencent.angel.pytorch.optim.InternalPSOps.readWeightsUnsafe(weights, output)
+    else {
+      val values = weights.pull().asInstanceOf[IntFloatVector].getStorage.getValues
+      output.bulkPut(0, values, 0, values.length)
+      0
+    }
+
+  def weightSize: Int = Math.toIntExact(weights.dimension)
+
+  /** GitHub HEAD compatibility: no cross-batch averaging; interval settings are ignored. */
+  def resetWeightsGradAccumulation(): Unit = ()
+
+  def discardWeightsGradAccumulation(): Unit = ()
+
+  def withWeightsGradAccumulation[T](optim: AsyncOptim)(body: => T): T =
+    GraphUnsafeBatch.withConfiguration(body)
+
+  def flushWeightsGradAccumulation(optim: AsyncOptim): Unit = ()
+
+  protected def pushUnsafeWeights(grads: com.tencent.angel.pytorch.unsafe.OneDimFloatArray,
+                                  optim: AsyncOptim): Unit =
+    com.tencent.angel.pytorch.optim.UnsafePSOps.update(weights, grads, optim)
+
+  def stepUnsafe(grads: com.tencent.angel.pytorch.unsafe.OneDimFloatArray, optim: AsyncOptim): Unit =
+    pushUnsafeWeights(grads, optim)
+
   def readWeights(): Array[Float] =
-    weights.pull().asInstanceOf[IntFloatVector].getStorage.getValues
+    if (com.tencent.angel.pytorch.optim.InternalPSOps.enabled)
+      com.tencent.angel.pytorch.optim.InternalPSOps.readWeights(weights)
+    else weights.pull().asInstanceOf[IntFloatVector].getStorage.getValues
 
   def setWeights(values: Array[Float]): Unit = {
     val update = VFactory.denseFloatVector(values)
     weights.update(update)
   }
 
-  def step(grads: Array[Float], optim: AsyncOptim): Unit = {
+  protected def pushHeapWeights(grads: Array[Float], optim: AsyncOptim): Unit = {
     val update = VFactory.denseFloatVector(grads)
     optim.asyncUpdate(weights, 1, update).get()
   }
+
+  def step(grads: Array[Float], optim: AsyncOptim): Unit =
+    pushHeapWeights(grads, optim)
 
   /* summary functions */
   def nnzNodes(): Long = {
@@ -248,7 +287,7 @@ class GNNPSModel(graph: PSMatrix,
                               batchFeats: Array[Array[IntFloatVector]]): Unit = {
     val features = new Array[IElement](batchFeats.length)
     for (i <- features.indices) {
-      features(i) = new LongEdgeFeats(batchNeighbors(i), batchFeats(i))
+      features(i) = FeatureCompat.encodeEdges(batchNeighbors(i), batchFeats(i))
     }
 
     val func = new InitEdgeFeats(new GeneralInitParam(graph.id, batchKeys, features))
@@ -270,18 +309,39 @@ class GNNPSModel(graph: PSMatrix,
   def initNodeFeaturesByBatch(batchKeys: Array[Long], batchFeatures: Array[IntFloatVector]): Unit = {
     val features = new Array[IElement](batchFeatures.length)
     for (i <- features.indices) {
-      features(i) = new Feature(batchFeatures(i))
+      features(i) = FeatureCompat.encode(batchFeatures(i))
     }
 
-    val func = new InitNodeFeats(new GeneralInitParam(graph.id, batchKeys, features))
+    val func = new InitNodeFeats(new com.tencent.angel.graph.client.psf.init.initnodefeats.InitNodeFeatureParam(graph.id, batchKeys, features, FeatureKeyType.INT))
     graph.asyncPsfUpdate(func).get()
     println(s"init ${batchKeys.length} node features")
   }
 
-  def getFeatures(keys: Array[Long]): Long2ObjectOpenHashMap[IntFloatVector] = {
-    graph.psfGet(new GetNodeFeats(new GetNodeAttrsParam(graph.id, keys)))
-      .asInstanceOf[GetNodeFeatsResult].getnodeIdToFeats
+  /** Compact `Feature` storage path aligned with the internal GNNPSModel. */
+  def initNodeFeaturesCompactByBatch(batchKeys: Array[Long], batchFeatures: Array[Feature],
+                                     keyType: FeatureKeyType = FeatureKeyType.INT): Unit = {
+    val elems = new Array[IElement](batchFeatures.length)
+    for (i <- elems.indices) elems(i) = FeatureCompat.encodeFeature(batchFeatures(i))
+    val func = new InitNodeFeats(new com.tencent.angel.graph.client.psf.init.initnodefeats.InitNodeFeatureParam(
+      graph.id, batchKeys, elems, keyType))
+    graph.asyncPsfUpdate(func).get()
   }
+
+  /**
+   * V2 callers need IntFloatVector values, but the PS request itself is shared
+   * with the V3 path: getFeaturesRaw routes through the INTERNAL
+   * GetMultiNodeFeatsV2 PSF (or the upstream PSF when disabled). Decoding the
+   * raw Feature map keeps the V2 return contract unchanged.
+   */
+  def getFeatures(keys: Array[Long]): Long2ObjectOpenHashMap[IntFloatVector] =
+    FeatureCompat.decodeMap(getFeaturesRaw(keys))
+
+  /** Raw `Feature` map for the V3 off-heap path; avoids decodeMap wrapper objects. */
+  def getFeaturesRaw(keys: Array[Long]): Long2ObjectOpenHashMap[com.tencent.angel.graph.data.Feature] =
+    if (com.tencent.angel.pytorch.optim.InternalPSOps.enabled)
+      com.tencent.angel.pytorch.optim.InternalPSOps.getFeaturesRaw(graph, keys)
+    else graph.psfGet(new GetNodeFeats(new GetNodeAttrsParam(graph.id, keys)))
+      .asInstanceOf[GetNodeFeatsResult].getnodeIdToFeats
 
   def sampleFeatures(size: Int): Array[IntFloatVector] = {
     val features = new Array[IntFloatVector](size)
@@ -289,7 +349,8 @@ class GNNPSModel(graph: PSMatrix,
     var nxtSize = size
     while (start < size) {
       val func = new SampleNodeFeat(new SampleNodeFeatParam(graph.id, nxtSize))
-      val res = graph.psfGet(func).asInstanceOf[SampleNodeFeatResult].getNodeFeats
+      val res = FeatureCompat.decodeArray(graph.psfGet(func).asInstanceOf[SampleNodeFeatResult].getNodeFeats)
+      if (res.isEmpty) throw new IllegalStateException("Node feature sampling returned no data")
       Array.copy(res, 0, features, start, math.min(res.length, size - start))
       start += res.length
       nxtSize = (nxtSize + 1) / 2
@@ -306,21 +367,21 @@ class GNNPSModel(graph: PSMatrix,
     }
 
     val result = graph.psfGet(
-      new SampleNeighborWithType(new SampleNeighborWithTypeParam(graph.id, keys, count, sampleType)))
+      new SampleNeighborWithType(new SampleNeighborWithTypeParam(graph.id, keys, count, sampleType, NeighborStorageType.LONGARRAY)))
       .asInstanceOf[SampleNeighborResultWithType]
-    (result.getNodeIdToSampleNeighbors, result.getNodeIdToSampleNeighborsType, result.getNodeIdToSampleEdgeType)
+    (FeatureCompat.neighbors(result.getNodeIdToSampleNeighbors), result.getNodeIdToSampleNeighborsType, result.getNodeIdToSampleEdgeType)
   }
 
   def sampleNeighbors(keys: Array[Long], count: Int): Long2ObjectOpenHashMap[Array[Long]] = {
-    graph.psfGet(new SampleNeighbor(new SampleNeighborParam(graph.id, keys, count)))
-      .asInstanceOf[SampleNeighborResult].getNodeIdToSampleNeighbors
+    FeatureCompat.neighbors(graph.psfGet(new SampleNeighbor(new SampleNeighborParam(graph.id, keys, count, NeighborStorageType.LONGARRAY)))
+      .asInstanceOf[SampleNeighborResult].getNodeIdToSampleNeighbors)
   }
 
   def sampleEdgeFeatures(keys: Array[Long], count: Int): (Long2ObjectOpenHashMap[Array[Long]], Long2ObjectOpenHashMap[Array[IntFloatVector]])= {
-    val param = new SampleEdgeFeatParam(graph.id, keys, count)
+    val param = new SampleEdgeFeatParam(graph.id, keys, count, NeighborStorageType.LONGARRAY)
     val func = new SampleEdgeFeat(param)
     val result = graph.psfGet(func).asInstanceOf[SampleEdgeFeatResult]
-    (result.getNodeIdToSampleNeighbors, result.getNodeIdToSampleEdgeFeats)
+    (FeatureCompat.neighbors(result.getNodeIdToSampleNeighbors), FeatureCompat.edges(result.getNodeIdToSampleEdgeFeats))
   }
 
   def getNodesWithOutDegree(index: Int, numPartitions: Int): Array[Long] = {

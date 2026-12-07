@@ -114,20 +114,28 @@ class DeepFM(torch.nn.Module):
             output = torch.relu(output.matmul(mats[i * 2]) + mats[i * 2 + 1])
         return output.view(-1)
 
-    def forward_(self, batch_size, index, feats, values, bias, weights, embeddings, mats, fields=torch.Tensor([])):
-        # type: (int, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, List[Tensor], Tensor) -> Tensor
+    # The C++ JNI layer (angel_torch.cc Torch_forward / add_inputs with its
+    # reverse step) always passes the full INTERNAL contract:
+    #   batch_size, training, index, feats, values, targets, bias, weights,
+    #   embeddings, mats, [fields], [dense_inputs]
+    def forward_(self, batch_size, training, index, feats, values, targets, bias, weights,
+                 embeddings, mats, fields=torch.Tensor([]), dense_inputs=torch.Tensor([])):
+        # type: (int, int, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, List[Tensor], Tensor, Tensor) -> Tensor
         first = self.first_order(batch_size, index, values, bias, weights)
         second = self.second_order(batch_size, index, values, embeddings)
         higher = self.higher_order(batch_size, index, embeddings, mats, fields)
+        output = torch.sigmoid(first + second + higher)
+        if training == 1:
+            return self.loss(output, targets.view(-1))
+        return output
 
-        return torch.sigmoid(first + second + higher)
-
-    def forward(self, batch_size, index, feats, values, fields=torch.Tensor([])):
-        # type: (int, Tensor, Tensor, Tensor, Tensor) -> Tensor
+    def forward(self, batch_size, training, index, feats, values, targets,
+                fields=torch.Tensor([]), dense_inputs=torch.Tensor([])):
+        # type: (int, int, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor) -> Tensor
         batch_first = F.embedding(feats, self.weights)
         batch_second = F.embedding(feats, self.embedding)
-        return self.forward_(batch_size, index, feats, values,
-                             self.bias, batch_first, batch_second, self.mats, fields)
+        return self.forward_(batch_size, training, index, feats, values, targets,
+                             self.bias, batch_first, batch_second, self.mats, fields, dense_inputs)
 
     @torch.jit.export
     def loss(self, output, targets):

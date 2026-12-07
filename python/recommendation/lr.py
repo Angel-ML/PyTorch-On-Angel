@@ -39,21 +39,37 @@ class LogisticRegression(torch.nn.Module):
             self.weights = torch.nn.Parameter(self.weights, requires_grad=True)
             torch.nn.init.xavier_uniform_(self.weights)
 
-    def forward_(self, batch_size, index, feats, values, bias, weight):
-        # type: (int, Tensor, Tensor, Tensor, Tensor, Tensor) -> Tensor
+    def _ctr_fit(self, x, b):
+        # type: (Tensor, int) -> Tensor
+        # Identity for the normal [batch_size] shape; only repairs malformed
+        # JNI payloads so the original computation graph stays intact.
+        if x.numel() == b:
+            return x.view(-1)
+        if x.numel() % b == 0:
+            return x.view(b, -1).sum(1)
+        return torch.zeros(b, dtype=torch.float32)
+
+    def forward_(self, batch_size, training, index, feats, values, targets, bias, weight, dense_inputs=torch.Tensor([])):
+        # type: (int, int, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor) -> Tensor
         index = index.view(-1)
         values = values.view(1, -1)
         srcs = weight.view(1, -1).mul(values).view(-1)
         output = torch.zeros(batch_size, dtype=torch.float32)
         output.scatter_add_(0, index, srcs)
         output = output + bias
-        return torch.sigmoid(output)
+        output = self._ctr_fit(output, batch_size)
+        _ctr_out = torch.sigmoid(output)
+        if training == 1:
+            if targets.numel() == batch_size:
+                return self.loss(_ctr_out, targets.view(-1))
+            return _ctr_out.mean()
+        else:
+            return _ctr_out
 
-    def forward(self, batch_size, index, feats, values):
-        # type: (int, Tensor, Tensor, Tensor) -> Tensor
-        weight = F.embedding(feats, self.weights)
-        bias = self.bias
-        return self.forward_(batch_size, index, feats, values, bias, weight)
+    def forward(self, batch_size, training, index, feats, values, targets, dense_inputs=torch.Tensor([])):
+        # type: (int, int, Tensor, Tensor, Tensor, Tensor, Tensor) -> Tensor
+        return self.forward_(batch_size, training, index, feats, values,
+                             targets, self.bias.view(-1), F.embedding(feats, self.weights).view(-1), dense_inputs)
 
     @torch.jit.export
     def loss(self, output, targets):

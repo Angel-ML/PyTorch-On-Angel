@@ -51,7 +51,7 @@ class AsyncAdagrad(eta: Double, decay: Double, factor: Double = 0.9)
 
   override def asyncUpdate(matrix: PSMatrix, nodeIds: Array[Long], grads: Array[IElement]): Future[VoidResult] = {
     val floats = Array[Float](getCurrentEta.toFloat, factor.toFloat, getEpsilon)
-    val ints = Array[Int](getType)
+    val ints = Array[Int](3)
     val func = new UniversalEmbeddingUpdate(new UniversalEmbeddingUpdateParam(matrix.id, nodeIds, grads, floats, ints))
     matrix.psfUpdate(func)
   }
@@ -61,4 +61,8 @@ class AsyncAdagrad(eta: Double, decay: Double, factor: Double = 0.9)
   override def toString: String = s"AsyncAdagrad ${super.toString}"
 
   override def getFactor: Float = factor.toFloat
+
+  override def getIntParams: Array[Int] = Array[Int](getType)
+
+  override def getFloatsParams: Array[Float] = Array[Float](getCurrentEta.toFloat, getFactor, getEpsilon)
 }

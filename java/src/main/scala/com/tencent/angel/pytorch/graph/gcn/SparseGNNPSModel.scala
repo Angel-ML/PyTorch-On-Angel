@@ -45,12 +45,31 @@ class SparseGNNPSModel(graph: PSMatrix,
     embedding.psfUpdate(func).get()
   }
 
+  def getEmbeddingUnsafe(indices: Array[Int], output: com.tencent.angel.pytorch.unsafe.OneDimFloatArray,
+                         values: Array[Float] = null): Int =
+    com.tencent.angel.pytorch.optim.UnsafePSOps.pull(embedding, (0 until embeddingDim).toArray, indices, output, values)
+
+  def updateEmbeddingUnsafe(indices: Array[Int], grads: com.tencent.angel.pytorch.unsafe.OneDimFloatArray,
+                            optim: AsyncOptim): Unit =
+    com.tencent.angel.pytorch.optim.UnsafePSOps.update(embedding, (0 until embeddingDim).toArray, indices, grads, embeddingDim, optim)
+
+  def embeddingSize: Int = embeddingDim
+
   def getEmbedding(indices: Array[Int]): Array[Vector] = {
-    embedding.pull((0 until embeddingDim).toArray, indices)
+    if (com.tencent.angel.pytorch.optim.UnsafePSOps.enabled) {
+      val rows = (0 until embeddingDim).toArray
+      val values = com.tencent.angel.pytorch.optim.UnsafePSOps.pullAsArray(embedding, rows, indices)
+      FeatureCompat.embeddingColumns(indices, embeddingDim, values)
+    } else embedding.pull((0 until embeddingDim).toArray, indices)
   }
 
   def updateEmbedding(grads: Array[Vector], optim: AsyncOptim): Unit = {
-    optim.update(embedding, embeddingDim, (0 until embeddingDim).toArray, grads)
+    if (com.tencent.angel.pytorch.optim.UnsafePSOps.enabled) {
+      val (indices, values) = FeatureCompat.columnGradients(grads, embeddingDim)
+      if (indices.nonEmpty)
+        com.tencent.angel.pytorch.optim.UnsafePSOps.update(
+          embedding, (0 until embeddingDim).toArray, indices, values, embeddingDim, optim)
+    } else optim.update(embedding, embeddingDim, (0 until embeddingDim).toArray, grads)
   }
 
   override

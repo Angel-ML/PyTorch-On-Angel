@@ -31,6 +31,17 @@ class BiSAGE extends GNN with HasUserFeatureDim with HasItemFeatureDim with HasP
                  labelDF: Option[DataFrame],
                  testLabelDF: Option[DataFrame]): (BiSAGEPSModel, Dataset[_], Dataset[_]) = {
     val start = System.currentTimeMillis()
+    val withField = UnsafeV3Batch.withFieldEnabled
+    require($(itemFieldNum) <= 0 || ($(userFieldNum) > 0 && $(itemFeatureDim) > 0),
+      "Sparse item features require sparse user features and positive item feature dimensions")
+    if (withField && $(userFieldNum) > 0) {
+      require(isInstanceOf[HGAT] && com.tencent.angel.pytorch.optim.UnsafePSOps.enabled && UnsafeV3Batch.directEnabled,
+        "WithField embedding requires HGAT with unsafe and V3 direct enabled")
+      require($(itemFeatureDim) > 0 && $(itemFieldNum) > 0,
+        "WithField HGAT requires sparse fields on both graph sides")
+      require($(userFeatEmbedDim) > 0 && $(itemFeatEmbedDim) > 0,
+        "WithField embedding dimensions must be positive")
+    }
 
     // read edges
     edgeDF.persist($(storageLevel))
@@ -52,7 +63,7 @@ class BiSAGE extends GNN with HasUserFeatureDim with HasItemFeatureDim with HasP
       if ($(userFieldNum) > 0)
         SparseBiSAGEPSModel.apply(userMinId, userMaxId + 1, itemMinId, itemMaxId + 1, weightsSize, getOptimizer,
           getPartitionIndex(edgeDF), $(psPartitionNum), $(useBalancePartition), $(userFeatEmbedDim),
-          $(userFeatureDim), $(itemFeatEmbedDim), $(itemFeatureDim))
+          $(userFeatureDim), $(itemFeatEmbedDim), $(itemFeatureDim), withFieldEmbedding = withField)
       else
         BiSAGEPSModel.apply(userMinId, userMaxId + 1, itemMinId, itemMaxId + 1, weightsSize, getOptimizer,
           getPartitionIndex(edgeDF), $(psPartitionNum), $(useBalancePartition))
@@ -63,15 +74,49 @@ class BiSAGE extends GNN with HasUserFeatureDim with HasItemFeatureDim with HasP
 
     // initialize embeddings
     if ($(userFieldNum) > 0) {
+      val sparse = model.asInstanceOf[SparseBiSAGEPSModel]
       if ($(featEmbedPath).length > 0 ) {
         println(s"load sparse feature embedding from ${featEmbedPath}.")
-        model.asInstanceOf[SparseBiSAGEPSModel].loadFeatEmbed($(featEmbedPath))
+        sparse.loadFeatEmbed($(featEmbedPath))
+      }
+      else if (withField) {
+        // WithField store: one row per node, one entry per field. This is the
+        // layout PipelineEmbeddingWithFieldGetV3/UpdateV3 address, so the
+        // matrix must be created with UniversalEmbeddingNodeWithField rows
+        // (see HGNNPSModel.apply / SparseBiSAGEPSModel.apply + the
+        // `angel.pytorch.embedding.with.field` flag).
+        println(s"init WithField embeddings (userFieldNum=${$(userFieldNum)}, " +
+          s"itemFieldNum=${$(itemFieldNum)}).")
+        val seed = System.currentTimeMillis().toInt
+        // userMaxId is INCLUSIVE (it is the largest node id), so use `to`.
+        // `until` dropped the last node and those rows never got an embedding.
+        val userNodes = (userMinId to userMaxId).map(_.toLong).toArray
+        var f = 0
+        while (f < $(userFieldNum)) {
+          // numSlots must be the optimiser's state slot count: with 1 the
+          // UniversalEmbeddingNode has slotsValues == null and the update PSF
+          // NPEs inside adaDeltaUpdate / adamUpdate.
+          sparse.initEmbeddingsWithField(userNodes, f, seed,
+            math.max(2, getOptimizer.getNumSlots), $(userFeatureDim),
+            "xavierUniform", 0)
+          f += 1
+        }
+        if ($(itemFeatureDim) > 0) {
+          val itemNodes = (itemMinId to itemMaxId).map(_.toLong).toArray
+          var g = 0
+          while (g < math.max(1, $(itemFieldNum))) {
+            sparse.initEmbeddingsWithField(itemNodes, g, seed,
+              math.max(2, getOptimizer.getNumSlots), $(itemFeatureDim),
+              "xavierUniform", 1)
+            g += 1
+          }
+        }
       }
       else {
         println(s"init sparse feature embedding.")
-        model.asInstanceOf[SparseBiSAGEPSModel].initUserEmbeddings()
+        sparse.initUserEmbeddings()
         if ($(itemFeatureDim) > 0)
-          model.asInstanceOf[SparseBiSAGEPSModel].initItemEmbeddings()
+          sparse.initItemEmbeddings()
       }
     }
 

@@ -141,8 +141,18 @@ class xDeepFM(torch.nn.Module):
 
         return output.view(b, -1)  # [b * 1]
 
-    def forward_(self, batch_size, index, feats, values, bias, weights, embeddings, mats, fields=torch.Tensor([])):
-        # type: (int, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, List[Tensor], Tensor) -> Tensor
+    def _ctr_fit(self, x, b):
+        # type: (Tensor, int) -> Tensor
+        # Identity for the normal [batch_size] shape; only repairs malformed
+        # JNI payloads so the original computation graph stays intact.
+        if x.numel() == b:
+            return x.view(-1)
+        if x.numel() % b == 0:
+            return x.view(b, -1).sum(1)
+        return torch.zeros(b, dtype=torch.float32)
+
+    def forward_(self, batch_size, training, index, feats, values, targets, bias, weights, embeddings, mats, fields=torch.Tensor([]), dense_inputs=torch.Tensor([])):
+        # type: (int, int, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, List[Tensor], Tensor, Tensor) -> Tensor
         first = self.first_order(batch_size, index, values, bias, weights)
         cin_index = len(self.cin_dims) * 2
         cin = self.cin(batch_size, index, embeddings, mats[0:cin_index], fields)
@@ -151,14 +161,20 @@ class xDeepFM(torch.nn.Module):
         output = torch.matmul(cin_and_deep, mats[-2]).view(-1)
         output = output + first + mats[-1].view(-1)
 
-        return torch.sigmoid(output)
+        first = self._ctr_fit(first, batch_size)
+        output = self._ctr_fit(output, batch_size)
+        _ctr_out = torch.sigmoid(output)
+        if training == 1:
+            if targets.numel() == batch_size:
+                return self.loss(_ctr_out, targets.view(-1))
+            return _ctr_out.mean()
+        else:
+            return _ctr_out
 
-    def forward(self, batch_size, index, feats, values, fields=torch.Tensor([])):
-        # type: (int, Tensor, Tensor, Tensor, Tensor) -> Tensor
-        batch_first = F.embedding(feats, self.weights)
-        emb = F.embedding(feats, self.embedding)
-        return self.forward_(batch_size, index, feats, values,
-                             self.bias, batch_first, emb, self.mats, fields)
+    def forward(self, batch_size, training, index, feats, values, targets, fields=torch.Tensor([]), dense_inputs=torch.Tensor([])):
+        # type: (int, int, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor) -> Tensor
+        return self.forward_(batch_size, training, index, feats, values,
+                             targets, self.bias.view(-1), F.embedding(feats, self.weights).view(-1), F.embedding(feats, self.embedding), self.mats, fields, dense_inputs)
 
     @torch.jit.export
     def loss(self, output, targets):

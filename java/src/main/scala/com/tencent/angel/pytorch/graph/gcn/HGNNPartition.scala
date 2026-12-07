@@ -43,7 +43,7 @@ class HGNNPartition(index: Int,
                  nodeNames: String,
                  filterSameNode: Boolean,
                  embedDims: Map[String, Int],
-                 featureSplitIdxs: Map[String, Int]): (Double, Long, Int) = {
+                 featureSplitIdxs: Map[String, Int]): (Double, Long, Int) = model.withWeightsGradAccumulation(optim) {
     val idxs = if (trainIdx != null && trainIdx.contains(graphType) && trainIdx.get(graphType).nonEmpty) {
       trainIdx.getOrElse(graphType, new Array[Int](0))
     } else keys.getOrElse(graphType, new Array[Long](0)).indices.toArray
@@ -53,15 +53,15 @@ class HGNNPartition(index: Int,
     TorchModel.setPath(torchModelPath)
     val torch = TorchModel.get()
     var numStep = 0
-    while (batchIterator.hasNext) {
-      val batch = batchIterator.next().toArray
-      val loss = trainBatch(batch, model, featureDims, optim, numSamples, torch, graphType,
-        fieldNums, fieldMultiHot, metaPaths, nodeNames, filterSameNode, embedDims, featureSplitIdxs)
-      lossSum += loss * batch.length
-      numStep += 1
-    }
-
-    TorchModel.put(torch)
+    try {
+      while (batchIterator.hasNext) {
+        val batch = batchIterator.next().toArray
+        val loss = trainBatch(batch, model, featureDims, optim, numSamples, torch, graphType,
+          fieldNums, fieldMultiHot, metaPaths, nodeNames, filterSameNode, embedDims, featureSplitIdxs)
+        lossSum += loss * batch.length
+        numStep += 1
+      }
+    } finally TorchModel.put(torch)
     (lossSum, idxs.length, numStep)
   }
 
@@ -84,10 +84,17 @@ class HGNNPartition(index: Int,
     // recode nodes with different types
     val nodeNameIds = nNames.zipWithIndex.toMap
 
+    if (GraphUnsafeBatch.enabled) {
+      return GraphUnsafeBatch.train(model, torch, fieldNumsMap.nonEmpty, optim, false, null) {
+        makeParams(batchIdx, numSamplesMap, featureDimsMap, model, graphType, true,
+          fieldNumsMap, fieldMultiHot, metaPaths, nodeNameIds, filterSameNode, embedDims, featureSplitIdxs)
+      }._1
+    }
+
     val params = makeParams(batchIdx, numSamplesMap, featureDimsMap, model, graphType, true,
       fieldNumsMap, fieldMultiHot, metaPaths, nodeNameIds, filterSameNode, embedDims, featureSplitIdxs)
 
-    val weights = model.readWeights()
+    val weights = if (GraphUnsafeBatch.enabled) null else model.readWeights()
     params.put("weights", weights)
     val loss = torch.gcnBackward(params, fieldNumsMap.size > 0)
 
@@ -150,30 +157,28 @@ class HGNNPartition(index: Int,
                    embedDims: Map[String, Int],
                    featureSplitIdxs: Map[String, Int]): Iterator[(Long, String)] = {
 
-    val nNames = nodeNames.split(",")//total node type
-    // recode nodes with different types
-    val nodeNameIds = nNames.zipWithIndex.toMap
-
-    val batchIterator = keys.getOrElse(graphType, new Array[Long](0)).indices.sliding(batchSize, batchSize)
-    val weights = model.readWeights()
     TorchModel.setPath(torchModelPath)
     val torch = TorchModel.get()
 
-    val keyIterator = new Iterator[Array[(Long, String)]] with Serializable {
-      override def hasNext: Boolean = {
-        if (!batchIterator.hasNext) TorchModel.put(torch)
-        batchIterator.hasNext
+    GraphUnsafeBatch.inferenceIterator(model)(TorchModel.put(torch)) {
+      val nNames = nodeNames.split(",")//total node type
+      // recode nodes with different types
+      val nodeNameIds = nNames.zipWithIndex.toMap
+      val batchIterator = keys.getOrElse(graphType, new Array[Long](0)).indices.sliding(batchSize, batchSize)
+      val weights = if (GraphUnsafeBatch.enabled) null else model.readWeights()
+      val keyIterator = new Iterator[Array[(Long, String)]] with Serializable {
+        override def hasNext: Boolean = batchIterator.hasNext
+
+        override def next: Array[(Long, String)] = {
+          val batch = batchIterator.next().toArray
+          val output = genEmbeddingBatch(batch, model, featureDimsMap, numSamplesMap, weights, torch, graphType,
+            fieldNums, fieldMultiHot, metaPaths, nodeNameIds, filterSameNode, embedDims, featureSplitIdxs)
+          output.toArray
+        }
       }
 
-      override def next: Array[(Long, String)] = {
-        val batch = batchIterator.next().toArray
-        val output = genEmbeddingBatch(batch, model, featureDimsMap, numSamplesMap, weights, torch, graphType,
-          fieldNums, fieldMultiHot, metaPaths, nodeNameIds, filterSameNode, embedDims, featureSplitIdxs)
-        output.toArray
-      }
+      keyIterator.flatMap(f => f.iterator)
     }
-
-    keyIterator.flatMap(f => f.iterator)
   }
 
   def genEmbeddingBatch(batchIdx: Array[Int],
@@ -192,11 +197,19 @@ class HGNNPartition(index: Int,
                         featureSplitIdxs: Map[String, Int]): Iterator[(Long, String)] = {
 
     val batchIds = batchIdx.map(idx => keys.getOrElse(graphType, null)(idx))
-    val params = makeParams(batchIdx, featureDimsMap, numSamplesMap, model, graphType,
-      false, fieldNums, fieldMultiHot, metaPaths, nodeNameIds, filterSameNode, embedDims, featureSplitIdxs)
-    params.put("agg_node", new Integer(nodeNameIds.getOrElse(graphType, 0)))
-    params.put("weights", weights)
-    val output = torch.gcnEmbedding(params)
+    def make(): JMap[String, Object] = {
+      val params = makeParams(batchIdx, featureDimsMap, numSamplesMap, model, graphType,
+        false, fieldNums, fieldMultiHot, metaPaths, nodeNameIds, filterSameNode, embedDims, featureSplitIdxs)
+      params.put("agg_node", Int.box(nodeNameIds.getOrElse(graphType, 0)))
+      params
+    }
+    val output = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, "embedding_", fieldNums.nonEmpty)(make()).asInstanceOf[Array[Float]]
+    } else {
+      val params = make()
+      params.put("weights", weights)
+      torch.gcnEmbedding(params)
+    }
     assert(output.length % batchIdx.length == 0)
     val outputDim = output.length / batchIdx.length
     output.sliding(outputDim, outputDim)

@@ -77,10 +77,9 @@ class GraphAdjPartition(index: Int,
       idx += 1
     }
 
-    val splitPoint = (size * (1 - testRatio)).toInt
-    val (trainIdx, testIdx) = idxHasLabels.splitAt(splitPoint)
-    val (trainLabels, testLabels) = labels.splitAt(splitPoint)
-    (trainIdx, testIdx, trainLabels, testLabels)
+    val (trainPositions, testPositions) = idxHasLabels.indices.partition(i => NodeLabelSplit.isTraining(keys(idxHasLabels(i)), testRatio))
+    (trainPositions.map(idxHasLabels(_)).toArray, testPositions.map(idxHasLabels(_)).toArray,
+      trainPositions.map(labels(_)).toArray, testPositions.map(labels(_)).toArray)
   }
 
   def splitTrainTestM(model: GNNPSModel, testRatio: Float): (Array[Int], Array[Int], Array[Array[Float]], Array[Array[Float]]) = {

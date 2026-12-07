@@ -15,22 +15,36 @@ class Aggregator extends GCN {
                         hops: Int): DataFrame = {
     val (minId, maxId, _) = getMinMaxId(edges)
     var featureList = features
-    var feats: DataFrame = null
-    for (hop <- 1 to hops) {
-      initFeatures(model, features, minId, maxId)
-      feats = genEmbedding(model, graph)
-      feats = features.toDF("node", "feature").persist($(storageLevel))
-
-      val rdd_feature_merged = featureList
-        .join(feats.toDF("node", "feature2"), "node")
-        .rdd
-        .map(row => (row.getLong(0),
-          row.getString(1) + " " + row.getString(2).replace(',', ' ')))
-      // Delimiter of features and smoothed features should both be a space instead of a comma
-
-      featureList = features.sparkSession.createDataFrame(rdd_feature_merged).toDF("node", "feature")
+    var currentFeatures = features
+    try {
+      for (hop <- 1 to hops) {
+        initFeatures(model, currentFeatures, minId, maxId)
+        val feats = genEmbedding(model, graph).toDF("node", "feature").persist($(storageLevel))
+        try {
+          feats.count()
+          val previous = featureList
+          val rddFeatureMerged = previous
+            .join(feats.toDF("node", "feature2"), "node")
+            .rdd
+            .map(row => (row.getLong(0),
+              row.getString(1) + " " + row.getString(2).replace(',', ' ')))
+          val merged = features.sparkSession.createDataFrame(rddFeatureMerged)
+            .toDF("node", "feature").persist($(storageLevel))
+          try merged.count() catch { case t: Throwable => merged.unpersist(); throw t }
+          featureList = merged
+          if (previous ne features) previous.unpersist()
+          if (currentFeatures ne features) currentFeatures.unpersist()
+          currentFeatures = feats
+        } catch { case t: Throwable => feats.unpersist(); throw t }
+      }
+      featureList
+    } catch {
+      case t: Throwable =>
+        if (featureList ne features) featureList.unpersist()
+        throw t
+    } finally {
+      if (currentFeatures ne features) currentFeatures.unpersist()
     }
-    featureList
   }
 
 }

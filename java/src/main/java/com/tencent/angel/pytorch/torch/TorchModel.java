@@ -20,6 +20,9 @@ import com.tencent.angel.exception.AngelException;
 import com.tencent.angel.ml.math2.matrix.CooLongFloatMatrix;
 import com.tencent.angel.pytorch.Torch;
 import com.tencent.angel.pytorch.model.TorchModelType;
+import com.tencent.angel.pytorch.unsafe.OneDimFloatArray;
+import com.tencent.angel.pytorch.unsafe.UnsafePSBatch;
+import com.tencent.angel.pytorch.unsafe.UnsafeV3Params;
 import java.io.Serializable;
 import java.util.HashMap;
 import java.util.Map;
@@ -34,8 +37,8 @@ public class TorchModel implements Serializable {
   private static String path;
   private static BlockingQueue<TorchModel> modelsQueue = new LinkedBlockingQueue<TorchModel>();
   private static AtomicInteger counter = new AtomicInteger(0);
-  private static int cores = SparkEnv.get().conf()
-          .getInt("spark.executor.cores", 1);
+  private static int cores = SparkEnv.get() == null ? 1
+          : SparkEnv.get().conf().getInt("spark.executor.cores", 1);
 
   // load library of torch and torch_angel
   static {
@@ -43,6 +46,7 @@ public class TorchModel implements Serializable {
   }
 
   private long ptr = 0;
+  private transient volatile Boolean unsafeConfiguration;
 
   private TorchModel() {
   }
@@ -60,7 +64,14 @@ public class TorchModel implements Serializable {
         throw new AngelException("The size of torch model exceeds the cores");
       }
     }
-    return modelsQueue.take();
+    TorchModel borrowed = modelsQueue.take();
+    try {
+      borrowed.refreshUnsafeConfiguration();
+      return borrowed;
+    } catch (RuntimeException | Error failure) {
+      modelsQueue.offer(borrowed);
+      throw failure;
+    }
   }
 
   public static void put(TorchModel torchModel) throws InterruptedException {
@@ -72,7 +83,12 @@ public class TorchModel implements Serializable {
   }
 
   private void init(String path) {
-    ptr = Torch.initPtr(path);
+    java.io.File modelFile = new java.io.File(path);
+    if (!modelFile.isFile()) {
+      modelFile = new java.io.File(org.apache.spark.SparkFiles.get(modelFile.getName()));
+    }
+    if (!modelFile.isFile()) throw new AngelException("TorchScript model not found: " + path);
+    ptr = Torch.initPtr(modelFile.getAbsolutePath());
   }
 
   public String name() {
@@ -229,20 +245,189 @@ public class TorchModel implements Serializable {
     return params;
   }
 
+  public synchronized void refreshUnsafeConfiguration() {
+    String override = System.getProperty("angel.pytorch.unsafe.enable");
+    if (override != null) unsafeConfiguration = Boolean.parseBoolean(override);
+    else {
+      SparkEnv env = SparkEnv.get();
+      unsafeConfiguration = env != null && env.conf().getBoolean("spark.angel.pytorch.unsafe.enable", false);
+    }
+  }
+
+  private boolean unsafeEnabled() {
+    Boolean scoped = UnsafePSBatch.scopedUnsafeEnabled();
+    if (scoped != null) return scoped;
+    Boolean cached = unsafeConfiguration;
+    if (cached == null) {
+      synchronized (this) {
+        if (unsafeConfiguration == null) refreshUnsafeConfiguration();
+        cached = unsafeConfiguration;
+      }
+    }
+    return cached;
+  }
+
+  /** One-shot evidence of which JNI path a model actually dispatched. */
+  private static final java.util.Set<String> MARKED =
+      java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
+
+  private static void markPath(String tag) {
+    if (!MARKED.add(tag)) return;
+    String line = "[V3-JNI] " + tag;
+    if (Boolean.getBoolean("angel.pytorch.unsafe.evidence.stdout")) {
+      SparkEnv env = SparkEnv.get();
+      String executor = env == null ? "none" : env.executorId();
+      System.out.println("[V3-RUNTIME] executor=" + executor + " pid="
+          + java.lang.management.ManagementFactory.getRuntimeMXBean().getName()
+          + " source=" + TorchModel.class.getProtectionDomain().getCodeSource().getLocation());
+      System.out.println(line);
+    }
+    String path = System.getProperty("angel.pytorch.unsafe.psf.log");
+    if (path != null) {
+      try {
+        java.nio.file.Files.write(java.nio.file.Paths.get(path),
+            (line + System.lineSeparator()).getBytes("UTF-8"),
+            java.nio.file.StandardOpenOption.CREATE,
+            java.nio.file.StandardOpenOption.APPEND);
+      } catch (Throwable ignored) { }
+    }
+  }
+
+  private float[] forwardParams(Map<String, Object> params, boolean serving) {
+    if (unsafeEnabled()) {
+      markPath("recommendation forwardV3 (off-heap)");
+      try (UnsafeV3Params v3 = UnsafeV3Params.acquire(params)) {
+        return Torch.forwardV3(ptr, v3.address(), serving);
+      }
+    }
+    return Torch.forward(ptr, params, serving);
+  }
+
+  private float backwardParams(Map<String, Object> params) {
+    markPath("recommendation heap backward (Torch.backward)");
+    return Torch.backward(ptr, params);
+  }
+
+  /** Explicit CTR training: all trainable inputs and gradients live in the caller's owner. */
+  public float backwardUnsafe(UnsafePSBatch owner, int batchSize, CooLongFloatMatrix batch,
+                              int embeddingDim, int[] matSizes, long[] fields, float[] targets) {
+    Map<String, Object> params = buildUnsafeCtrParams(owner, batchSize, batch, embeddingDim, matSizes, fields);
+    params.put("targets", targets);
+    markPath("recommendation backwardV3 (off-heap)");
+    try (UnsafeV3Params v3 = UnsafeV3Params.acquire(params)) {
+      return Torch.backwardV3(ptr, v3.address());
+    }
+  }
+
+  public float[] forwardUnsafe(UnsafePSBatch owner, int batchSize, CooLongFloatMatrix batch,
+                               int embeddingDim, int[] matSizes, long[] fields) {
+    return forwardParams(buildUnsafeCtrParams(owner, batchSize, batch, embeddingDim, matSizes, fields), false);
+  }
+
+  private Map<String, Object> buildUnsafeCtrParams(UnsafePSBatch owner, int batchSize, CooLongFloatMatrix batch,
+                                                 int embeddingDim, int[] matSizes, long[] fields) {
+    if (owner == null || owner.isClosed()) throw new IllegalArgumentException("Expected an open PS batch");
+    Map<String, Object> params = buildParams(batchSize, batch);
+    params.put(UnsafePSBatch.KEY, owner);
+    final int entries = batch.getColIndices().length;
+    params.put("bias", ctrBuffer(owner, "bias", 1));
+    params.put("weights", ctrBuffer(owner, "weights", entries));
+    if (embeddingDim > 0) {
+      params.put("embedding", ctrBuffer(owner, "embedding", Math.multiplyExact(entries, embeddingDim)));
+      params.put("embedding_dim", embeddingDim);
+    }
+    if (matSizes != null) {
+      if (matSizes.length % 2 != 0) throw new IllegalArgumentException("Expected pairs of matrix sizes");
+      int size = 0;
+      for (int i = 0; i < matSizes.length; i += 2) {
+        if (matSizes[i] < 0 || matSizes[i + 1] < 0) {
+          throw new IllegalArgumentException("Negative CTR matrix size");
+        }
+        size = Math.addExact(size, Math.multiplyExact(matSizes[i], matSizes[i + 1]));
+      }
+      params.put("mats", ctrBuffer(owner, "mats", size));
+      params.put("mats_sizes", matSizes);
+    }
+    if (fields != null) params.put("fields", fields);
+    return params;
+  }
+
+  private static OneDimFloatArray ctrBuffer(UnsafePSBatch owner, String key, int length) {
+    OneDimFloatArray value = owner.find(key);
+    if (value == null || value.getArrayLen() != length) {
+      throw new IllegalArgumentException("Missing or invalid CTR buffer: " + key);
+    }
+    return value;
+  }
+
+  private Object graphExec(String method, Map<String, Object> params, boolean sparse) {
+    try {
+      Map<String, Object> inputs = graphInputs(params);
+      if (unsafeEnabled() && UnsafeV3Params.supportsGraphExec(inputs, method)) {
+        markPath("gcnExecMethodV3 (off-heap)");
+        try (UnsafeV3Params v3 = UnsafeV3Params.acquire(inputs)) {
+          return Torch.gcnExecMethodV3(ptr, method, v3.address(), sparse);
+        }
+      }
+      markPath("gcnExecMethod heap fallback (V2)");
+      return Torch.gcnExecMethod(ptr, method, heapInputs(params), sparse);
+    } finally {
+      UnsafePSBatch.close(params);
+    }
+  }
+
+  private static Map<String, Object> graphInputs(Map<String, Object> params) {
+    boolean sparseIds = params.get("feats") instanceof int[]
+        && (params.containsKey("x") || params.containsKey("pos_x") || params.containsKey("neg_x"));
+    if (!sparseIds) return params;
+    Map<String, Object> inputs = new HashMap<>(params);
+    inputs.remove("feats");
+    return inputs;
+  }
+
+  private static Map<String, Object> heapInputs(Map<String, Object> params) {
+    Map<String, Object> inputs = graphInputs(params);
+    if (!UnsafeV3Params.hasOffHeapValues(inputs)) return inputs;
+    Map<String, Object> heap = new HashMap<>(inputs);
+    UnsafeV3Params.materializeHeap(heap);
+    return heap;
+  }
+
+  private float graphBackward(Map<String, Object> params, boolean sparse) {
+    return graphBackward(params, sparse, false);
+  }
+
+  private float graphBackward(Map<String, Object> params, boolean sparse, boolean gatne) {
+    if (unsafeEnabled() && UnsafeV3Params.supportsGraphBackward(params, sparse, gatne)) {
+      // Every gradient goes to the caller's off-heap buffers, not to temporary packed inputs.
+      markPath("gcnBackwardV3 (off-heap)");
+      try (UnsafeV3Params v3 = UnsafeV3Params.acquire(params)) {
+        return Torch.gcnBackwardV3(ptr, v3.address(), sparse);
+      }
+    }
+    if (UnsafeV3Params.hasOffHeapGraphGradients(params, sparse, gatne)) {
+      throw new IllegalArgumentException("Graph backward requires compatible off-heap gradient buffers "
+          + "with V3 enabled, or heap arrays for all gradient outputs");
+    }
+    markPath(gatne ? "gatneBackward heap (V2)" : "gcnBackward heap fallback (V2)");
+    Map<String, Object> heap = heapInputs(params);
+    return gatne ? Torch.gatneBackward(ptr, heap, sparse) : Torch.gcnBackward(ptr, heap, sparse);
+  }
+
   public float[] forward(int batchSize, CooLongFloatMatrix batch) {
     Map<String, Object> params = buildParams(batchSize, batch);
-    return Torch.forward(ptr, params, true);
+    return forwardParams(params, true);
   }
 
   public float[] forward(int batchSize, CooLongFloatMatrix batch, long[] fields) {
     Map<String, Object> params = buildParams(batchSize, batch);
     params.put("fields", fields);
-    return Torch.forward(ptr, params, true);
+    return forwardParams(params, true);
   }
 
   public float[] forward(int batchSize, CooLongFloatMatrix batch, float[] bias, float[] weights) {
     Map<String, Object> params = buildParams(batchSize, batch, bias, weights);
-    return Torch.forward(ptr, params, false);
+    return forwardParams(params, false);
   }
 
   public float[] forward(int batchSize, CooLongFloatMatrix batch, float[] bias, float[] weights,
@@ -250,7 +435,7 @@ public class TorchModel implements Serializable {
     Map<String, Object> params = buildParams(batchSize, batch, bias, weights);
     params.put("mats", mats);
     params.put("mats_sizes", matSizes);
-    return Torch.forward(ptr, params, false);
+    return forwardParams(params, false);
   }
 
   public float[] forward(int batchSize, CooLongFloatMatrix batch, float[] mats, int[] matSizes,
@@ -264,7 +449,7 @@ public class TorchModel implements Serializable {
     params.put("mats_sizes", matSizes);
     params.put("embeddings_array", embeddingsArray);
     params.put("embeddings_sizes", embeddingsSize);
-    return Torch.forward(ptr, params, false);
+    return forwardParams(params, false);
   }
 
   public float[] forward(int batchSize, CooLongFloatMatrix batch, float[] mats, int[] matSizes,
@@ -279,7 +464,7 @@ public class TorchModel implements Serializable {
     params.put("embeddings_array", embeddingsArray);
     params.put("embeddings_sizes", embeddingsSize);
     params.put("multi_forward_out", multiForwardOut);
-    return Torch.forward(ptr, params, false);
+    return forwardParams(params, false);
   }
 
   public float[] forward(int batchSize, CooLongFloatMatrix batch, float[] bias, float[] weights,
@@ -287,7 +472,7 @@ public class TorchModel implements Serializable {
     Map<String, Object> params = buildParams(batchSize, batch, bias, weights);
     params.put("embedding", embeddings);
     params.put("embedding_dim", embeddingDim);
-    return Torch.forward(ptr, params, false);
+    return forwardParams(params, false);
   }
 
   public float[] forward(int batchSize, CooLongFloatMatrix batch, float[] bias, float[] weights,
@@ -297,7 +482,7 @@ public class TorchModel implements Serializable {
     params.put("embedding_dim", embeddingDim);
     params.put("mats", mats);
     params.put("mats_sizes", matSizes);
-    return Torch.forward(ptr, params, false);
+    return forwardParams(params, false);
   }
 
   public float[] forward(int batchSize, CooLongFloatMatrix batch, float[] bias, float[] weights,
@@ -308,14 +493,14 @@ public class TorchModel implements Serializable {
     params.put("mats", mats);
     params.put("mats_sizes", matSizes);
     params.put("fields", fields);
-    return Torch.forward(ptr, params, false);
+    return forwardParams(params, false);
   }
 
   public float backward(int batchSize, CooLongFloatMatrix batch, float[] bias, float[] weights,
                         float[] targets) {
     Map<String, Object> params = buildParams(batchSize, batch, bias, weights);
     params.put("targets", targets);
-    return Torch.backward(ptr, params);
+    return backwardParams(params);
   }
 
   public float backward(int batchSize, CooLongFloatMatrix batch, float[] mats, int[] matSizes,
@@ -330,7 +515,7 @@ public class TorchModel implements Serializable {
     params.put("embeddings_array", embeddingsArray);
     params.put("embeddings_sizes", embeddingsSize);
     params.put("targets", targets);
-    return Torch.backward(ptr, params);
+    return backwardParams(params);
   }
 
   public float backward(int batchSize, CooLongFloatMatrix batch, float[] bias, float[] weights,
@@ -339,7 +524,7 @@ public class TorchModel implements Serializable {
     params.put("embedding", embeddings);
     params.put("embedding_dim", embeddingDim);
     params.put("targets", targets);
-    return Torch.backward(ptr, params);
+    return backwardParams(params);
   }
 
   public float backward(int batchSize, CooLongFloatMatrix batch, float[] bias, float[] weights,
@@ -350,7 +535,7 @@ public class TorchModel implements Serializable {
     params.put("mats", mats);
     params.put("mats_sizes", matSizes);
     params.put("targets", targets);
-    return Torch.backward(ptr, params);
+    return backwardParams(params);
   }
 
   public float backward(int batchSize, CooLongFloatMatrix batch, float[] bias, float[] weights,
@@ -363,7 +548,7 @@ public class TorchModel implements Serializable {
     params.put("mats_sizes", matSizes);
     params.put("fields", fields);
     params.put("targets", targets);
-    return Torch.backward(ptr, params);
+    return backwardParams(params);
   }
 
   public float[] dssmForward(int batchSize, long[] index, float[] values, float[] mats, int[] matSizes,
@@ -406,15 +591,15 @@ public class TorchModel implements Serializable {
     params.put("first_edge_index", firstEdgeIndex);
     params.put("second_edge_index", secondEdgeIndex);
     params.put("weights", weights);
-    return (float[]) Torch.gcnExecMethod(ptr, "forward_", params, false);
+    return (float[]) graphExec("forward_", params, false);
   }
 
   public float[] gcnForward(Map<String, Object> params) {
-    return (float[]) Torch.gcnExecMethod(ptr, "forward_", params, false);
+    return (float[]) graphExec("forward_", params, false);
   }
 
   public float[] gcnPred(Map<String, Object> params) {
-    return (float[]) Torch.gcnExecMethod(ptr, "embedding_predict_", params, false);
+    return (float[]) graphExec("embedding_predict_", params, false);
   }
 
   public long[] gcnPredict(int batchSize, float[] x, int featureDim, long[] firstEdgeIndex,
@@ -426,11 +611,11 @@ public class TorchModel implements Serializable {
     params.put("first_edge_index", firstEdgeIndex);
     params.put("second_edge_index", secondEdgeIndex);
     params.put("weights", weights);
-    return (long[]) Torch.gcnExecMethod(ptr, "predict_", params, false);
+    return (long[]) graphExec("predict_", params, false);
   }
 
   public Object gcnPredict(Map<String, Object> params) {
-    return Torch.gcnExecMethod(ptr, "predict_", params, false);
+    return graphExec("predict_", params, false);
   }
 
   public float gcnBackward(int batchSize, float[] x, int featureDim, long[] firstEdgeIndex,
@@ -443,15 +628,49 @@ public class TorchModel implements Serializable {
     params.put("second_edge_index", secondEdgeIndex);
     params.put("weights", weights);
     params.put("targets", targets);
-    return Torch.gcnBackward(ptr, params, false);
+    return graphBackward(params, false);
   }
 
   public float gcnBackward(Map<String, Object> params, boolean sparse) {
-    return Torch.gcnBackward(ptr, params, sparse);
+    return graphBackward(params, sparse);
+  }
+
+  /**
+   * V3 zero-copy training entry used by the unsafe pipeline: reads tensors
+   * directly from the packed off-heap struct and writes gradients back into
+   * the same PS buffers. The caller owns the struct's lifetime.
+   */
+  public float gcnBackwardV3(long address, boolean sparse) {
+    markPath("gcnBackwardV3 (off-heap, direct call)");
+    return Torch.gcnBackwardV3(ptr, address, sparse);
+  }
+
+  /** V3 zero-copy graph exec entry, mirroring the internal TorchModel wrapper. */
+  public Object gcnExecMethodV3(String method, long address, boolean sparse) {
+    markPath("gcnExecMethodV3 (off-heap, direct call)");
+    return Torch.gcnExecMethodV3(ptr, method, address, sparse);
+  }
+
+  /** Writes float output into caller-owned storage and synchronizes its logical length. */
+  public long gcnExecMethodV3ToUnsafe(String method, long address, OneDimFloatArray output,
+                                     boolean sparse) {
+    if (output == null) throw new IllegalArgumentException("Expected a float output buffer");
+    markPath("gcnExecMethodV3ToUnsafe (off-heap, direct call)");
+    long resultAddress;
+    try (com.tencent.angel.pytorch.unsafe.UnsafeStruct.Lease ignored = output.lease()) {
+      resultAddress = Torch.gcnExecMethodV3ToUnsafe(ptr, method, address, output.getStructAddress(), sparse);
+    }
+    output.adoptNativeLength();
+    return resultAddress;
+  }
+
+  public float gatneBackwardV3(long address, boolean sparse) {
+    markPath("gcnBackwardV3 (off-heap, GATNE)");
+    return Torch.gcnBackwardV3(ptr, address, sparse);
   }
 
   public float gatneBackward(Map<String, Object> params, boolean sparse) {
-    return Torch.gatneBackward(ptr, params, sparse);
+    return graphBackward(params, sparse, true);
   }
 
   public float[] gcnEmbedding(int batchSize, float[] x, int featureDim, long[] firstEdgeIndex,
@@ -465,19 +684,19 @@ public class TorchModel implements Serializable {
     if (secondEdgeIndex != null) {
       params.put("second_edge_index", secondEdgeIndex);
     }
-    return (float[]) Torch.gcnExecMethod(ptr, "embedding_", params, false);
+    return (float[]) graphExec("embedding_", params, false);
   }
 
   public float[] gcnEmbedding(Map<String, Object> params) {
-    return (float[]) Torch.gcnExecMethod(ptr, "embedding_", params, false);
+    return (float[]) graphExec("embedding_", params, false);
   }
 
   public float[] gcnEmbedding(Map<String, Object> params, boolean sparse) {
-    return (float[]) Torch.gcnExecMethod(ptr, "embedding_", params, sparse);
+    return (float[]) graphExec("embedding_", params, sparse);
   }
 
   public float[] gcnBiEmbedding(Map<String, Object> params, String method) {
-    return (float[]) Torch.gcnExecMethod(ptr, method, params, false);
+    return (float[]) graphExec(method, params, false);
   }
 
   public float dgiBackward(int batchSize, float[] pos_x, float[] neg_x, int featureDim,
@@ -492,7 +711,7 @@ public class TorchModel implements Serializable {
     if (secondEdgeIndex != null) {
       params.put("second_edge_index", secondEdgeIndex);
     }
-    return Torch.gcnBackward(ptr, params, false);
+    return graphBackward(params, false);
   }
 
   public float[] getParameters() {

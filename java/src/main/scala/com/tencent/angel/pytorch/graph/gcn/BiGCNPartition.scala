@@ -39,7 +39,7 @@ class BiGCNPartition(index: Int,
                  isSharedSamples: Boolean,
                  userFieldNum: Int,
                  itemFieldNum: Int,
-                 fieldMultiHot: Boolean): (Double, Long, Int,  Array[(Float, Float)]) = {
+                 fieldMultiHot: Boolean): (Double, Long, Int,  Array[(Float, Float)]) = model.withWeightsGradAccumulation(optim) {
     val batchIterator = userTrainIdx.zip(userTrainLabels).sliding(batchSize, batchSize)
     var lossSum = 0.0
 
@@ -47,7 +47,7 @@ class BiGCNPartition(index: Int,
     val torch = TorchModel.get()
     var numStep = 0
 
-    val pairs = new Iterator[Array[(Float, Float)]] with Serializable {
+    val pairs = try { new Iterator[Array[(Float, Float)]] with Serializable {
       override def hasNext: Boolean = {
         batchIterator.hasNext
       }
@@ -59,9 +59,7 @@ class BiGCNPartition(index: Int,
         numStep += 1
         output._1.zip(output._2)
       }
-    }.flatMap(p =>p).toArray
-
-    TorchModel.put(torch)
+    }.flatMap(p =>p).toArray } finally TorchModel.put(torch)
     (lossSum, keys.length, numStep, pairs)
   }
 
@@ -80,6 +78,14 @@ class BiGCNPartition(index: Int,
                  fieldMultiHot: Boolean = false): (Double, (Array[Float], Array[Float])) = {
 
     val targets = batchIdx.flatMap(_._2)
+
+    if (GraphUnsafeBatch.enabled) {
+      return GraphUnsafeBatch.train(model, torch, userFieldNum > 0 || itemFieldNum > 0,
+        optim, isSharedSamples, targets) {
+        makeParams(batchIdx.map(_._1), userNumSample, itemNumSample, userFeatureDim, itemFeatureDim,
+          model, graphType, true, userFieldNum, itemFieldNum, fieldMultiHot)
+      }
+    }
 
     var startTime = System.currentTimeMillis()
     val params = makeParams(batchIdx.map(_._1), userNumSample, itemNumSample, userFeatureDim, itemFeatureDim, model,
@@ -127,6 +133,9 @@ class BiGCNPartition(index: Int,
     (loss, output)
   }
 
+  private[gcn] def predictionSamples(isTest: Boolean): Array[(Int, Array[Float])] =
+    if (isTest) userTestIdx.zip(userTestLabels) else userTrainIdx.zip(userTrainLabels)
+
   def predictEpoch(curEpoch: Int,
                    batchSize: Int,
                    model: BiSAGEPSModel,
@@ -139,33 +148,21 @@ class BiGCNPartition(index: Int,
                    itemFieldNum: Int,
                    fieldMultiHot: Boolean): Iterator[(Array[Float], Array[Float])] = {
 
-    val zips = if (isTest) {
-      userTestIdx.zip(userTestLabels)
-    } else {
-      // randomly sample userTestIdx.length users
-      val num = math.min(userTestIdx.length, userTrainIdx.length)
-      val r = new Random()
-      val start = r.nextInt(userTrainIdx.length - num + 1)
-      userTrainIdx.zip(userTrainLabels).slice(start, start + num)
-    }
-    //    val zips = if (isTest) userTestIdx.zip(userTestLabels) else userTrainIdx.zip(userTrainLabels)
-    val batchIterator = zips.sliding(batchSize, batchSize)
-    val weights = model.readWeights()
-
     TorchModel.setPath(torchModelPath)
     val torch = TorchModel.get()
 
-    new Iterator[(Array[Float], Array[Float])] with Serializable {
-      override def hasNext: Boolean = {
-        if (!batchIterator.hasNext)
-          TorchModel.put(torch)
-        batchIterator.hasNext
-      }
+    GraphUnsafeBatch.inferenceIterator(model)(TorchModel.put(torch)) {
+      val zips = predictionSamples(isTest)
+      val batchIterator = zips.sliding(batchSize, batchSize)
+      val weights = if (GraphUnsafeBatch.enabled) null else model.readWeights()
+      new Iterator[(Array[Float], Array[Float])] with Serializable {
+        override def hasNext: Boolean = batchIterator.hasNext
 
-      override def next: (Array[Float], Array[Float]) = {
-        val batch = batchIterator.next()
-        predictBatch(batch, model, userFeatureDim, itemFeatureDim, userNumSample, itemNumSample, weights, torch,
-          userFieldNum, itemFieldNum, fieldMultiHot)
+        override def next: (Array[Float], Array[Float]) = {
+          val batch = batchIterator.next()
+          predictBatch(batch, model, userFeatureDim, itemFeatureDim, userNumSample, itemNumSample, weights, torch,
+            userFieldNum, itemFieldNum, fieldMultiHot)
+        }
       }
     }
   }
@@ -182,9 +179,17 @@ class BiGCNPartition(index: Int,
                    itemFieldNum: Int,
                    fieldMultiHot: Boolean): (Array[Float], Array[Float]) = {
     val targets = batchIdx.flatMap(f => f._2)
-    val params = makeParams(batchIdx.map(f => f._1), userNumSample, itemNumSample, userFeatureDim, itemFeatureDim, model, 0, false, userFieldNum, itemFieldNum, fieldMultiHot)
-    params.put("weights", weights)
-    val outputs = torch.gcnPredict(params)
+    val outputs = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, "predict_", userFieldNum > 0 || itemFieldNum > 0) {
+        makeParams(batchIdx.map(_._1), userNumSample, itemNumSample, userFeatureDim, itemFeatureDim,
+          model, 0, false, userFieldNum, itemFieldNum, fieldMultiHot)
+      }
+    } else {
+      val params = makeParams(batchIdx.map(_._1), userNumSample, itemNumSample, userFeatureDim, itemFeatureDim,
+        model, 0, false, userFieldNum, itemFieldNum, fieldMultiHot)
+      params.put("weights", weights)
+      torch.gcnPredict(params)
+    }
     outputs match {
       case f: Array[Float] => (targets, f)
       case l: Array[Long] => (targets, l.map(x => x.toFloat))
@@ -213,26 +218,25 @@ class BiGCNPartition(index: Int,
                    itemFieldNum: Int,
                    fieldMultiHot: Boolean): Iterator[(Long, String)] = {
 
-    val batchIterator = keys.indices.sliding(batchSize, batchSize)
-    val weights = model.readWeights()
     TorchModel.setPath(torchModelPath)
     val torch = TorchModel.get()
 
-    val keyIterator = new Iterator[Array[(Long, String)]] with Serializable {
-      override def hasNext: Boolean = {
-        if (!batchIterator.hasNext) TorchModel.put(torch)
-        batchIterator.hasNext
+    GraphUnsafeBatch.inferenceIterator(model)(TorchModel.put(torch)) {
+      val batchIterator = keys.indices.sliding(batchSize, batchSize)
+      val weights = if (GraphUnsafeBatch.enabled) null else model.readWeights()
+      val keyIterator = new Iterator[Array[(Long, String)]] with Serializable {
+        override def hasNext: Boolean = batchIterator.hasNext
+
+        override def next: Array[(Long, String)] = {
+          val batch = batchIterator.next().toArray
+          val output = genEmbeddingBatch(batch, model, userFeatureDim, itemFeatureDim,
+            userNumSample, itemNumSample, weights, torch, graphType, userFieldNum, itemFieldNum, fieldMultiHot)
+          output.toArray
+        }
       }
 
-      override def next: Array[(Long, String)] = {
-        val batch = batchIterator.next().toArray
-        val output = genEmbeddingBatch(batch, model, userFeatureDim, itemFeatureDim,
-          userNumSample, itemNumSample, weights, torch, graphType, userFieldNum, itemFieldNum, fieldMultiHot)
-        output.toArray
-      }
+      keyIterator.flatMap(f => f.iterator)
     }
-
-    keyIterator.flatMap(f => f.iterator)
   }
 
   def genLabelsEmbedding(batchSize: Int,
@@ -247,25 +251,25 @@ class BiGCNPartition(index: Int,
                          userFieldNum: Int,
                          itemFieldNum: Int,
                          fieldMultiHot: Boolean): Iterator[(Long, String, String, String)] = {
-    val weights = model.readWeights()
     TorchModel.setPath(torchModelPath)
     val torch = TorchModel.get()
-    val batchIterator = keys.indices.sliding(batchSize, batchSize)
-    val keysIterator = new Iterator[Array[(Long, String, String, String)]] with Serializable {
-      override def hasNext: Boolean = {
-        if (!batchIterator.hasNext) TorchModel.put(torch)
-        batchIterator.hasNext
+
+    GraphUnsafeBatch.inferenceIterator(model)(TorchModel.put(torch)) {
+      val weights = if (GraphUnsafeBatch.enabled) null else model.readWeights()
+      val batchIterator = keys.indices.sliding(batchSize, batchSize)
+      val keysIterator = new Iterator[Array[(Long, String, String, String)]] with Serializable {
+        override def hasNext: Boolean = batchIterator.hasNext
+
+        override def next: Array[(Long, String, String, String)] = {
+          val batch = batchIterator.next().toArray
+          val outputs = genLabelsEmbeddingBatch(batch, model, userFeatureDim, itemFeatureDim, userNumSample,
+            itemNumSample, weights, torch, graphType, multiLabelsNum, userFieldNum, itemFieldNum, fieldMultiHot)
+          outputs.toArray
+        }
       }
 
-      override def next: Array[(Long, String, String, String)] = {
-        val batch = batchIterator.next().toArray
-        val outputs = genLabelsEmbeddingBatch(batch, model, userFeatureDim, itemFeatureDim, userNumSample,
-          itemNumSample, weights, torch, graphType, multiLabelsNum, userFieldNum, itemFieldNum, fieldMultiHot)
-        outputs.toArray
-      }
+      keysIterator.flatMap(f => f.iterator)
     }
-
-    keysIterator.flatMap(f => f.iterator)
   }
 
   def genEmbeddingBatch(batchIdx: Array[Int],
@@ -282,11 +286,18 @@ class BiGCNPartition(index: Int,
                         fieldMultiHot: Boolean): Iterator[(Long, String)] = {
 
     val batchIds = batchIdx.map(idx => keys(idx))
-    val params = makeParams(batchIdx, userNumSample, itemNumSample, userFeatureDim, itemFeatureDim, model, graphType,
-      false, userFieldNum, itemFieldNum, fieldMultiHot)
-    params.put("weights", weights)
     val method = if(graphType == 0) "user_embedding_" else "item_embedding_"
-    val output = torch.gcnBiEmbedding(params, method)
+    val output = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, method, userFieldNum > 0 || itemFieldNum > 0) {
+        makeParams(batchIdx, userNumSample, itemNumSample, userFeatureDim, itemFeatureDim, model, graphType,
+          false, userFieldNum, itemFieldNum, fieldMultiHot)
+      }.asInstanceOf[Array[Float]]
+    } else {
+      val params = makeParams(batchIdx, userNumSample, itemNumSample, userFeatureDim, itemFeatureDim, model, graphType,
+        false, userFieldNum, itemFieldNum, fieldMultiHot)
+      params.put("weights", weights)
+      torch.gcnBiEmbedding(params, method)
+    }
     assert(output.length % batchIdx.length == 0)
     val outputDim = output.length / batchIdx.length
     output.sliding(outputDim, outputDim)
@@ -310,12 +321,25 @@ class BiGCNPartition(index: Int,
                               itemFieldNum: Int,
                               fieldMultiHot: Boolean): Iterator[(Long, String, String, String)] = {
     val batchIds = batchIdx.map(idx => keys(idx))
-    var params = makeParams(batchIdx, userNumSample, itemNumSample, userFeatureDim, itemFeatureDim, model, graphType, false, userFieldNum, itemFieldNum, fieldMultiHot)
-    params.put("weights", weights)
-    val embedding = torch.gcnEmbedding(params)
+    val embedding = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, "embedding_", userFieldNum > 0 || itemFieldNum > 0) {
+        makeParams(batchIdx, userNumSample, itemNumSample, userFeatureDim, itemFeatureDim, model,
+          graphType, false, userFieldNum, itemFieldNum, fieldMultiHot)
+      }.asInstanceOf[Array[Float]]
+    } else {
+      val params = makeParams(batchIdx, userNumSample, itemNumSample, userFeatureDim, itemFeatureDim, model,
+        graphType, false, userFieldNum, itemFieldNum, fieldMultiHot)
+      params.put("weights", weights)
+      torch.gcnEmbedding(params)
+    }
     assert(embedding.length % batchIds.length == 0)
-    params = makeParams(embedding, batchIds.length, weights)
-    val outputs = torch.gcnPred(params)
+    val outputs = if (GraphUnsafeBatch.enabled) {
+      GraphUnsafeBatch.exec(model, torch, "embedding_predict_", false) {
+        val params = makeParams(embedding, batchIds.length, weights)
+        params.put("batch_size", Int.box(batchIds.length))
+        params
+      }.asInstanceOf[Array[Float]]
+    } else torch.gcnPred(makeParams(embedding, batchIds.length, weights))
     assert(outputs.length % batchIds.length == 0)
     val numLabels = outputs.length / batchIds.length
     val outputDim = embedding.length / batchIdx.length

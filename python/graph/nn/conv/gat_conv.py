@@ -48,9 +48,9 @@ class GATConv(torch.jit.ScriptModule):
         self.att = Parameter(torch.Tensor(1, heads, 2 * out_channels))
 
         if bias and concat:
-            self.bias = Parameter(torch.Tensor(heads * out_channels))
+            self.bias = Parameter(torch.zeros(heads * out_channels))
         elif bias and not concat:
-            self.bias = Parameter(torch.Tensor(out_channels))
+            self.bias = Parameter(torch.zeros(out_channels))
         else:
             self.register_parameter('bias', None)
 

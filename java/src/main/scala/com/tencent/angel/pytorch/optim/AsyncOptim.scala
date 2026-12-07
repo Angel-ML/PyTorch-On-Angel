@@ -21,6 +21,13 @@ import com.tencent.angel.ml.math2.vector.Vector
 import com.tencent.angel.ml.matrix.psf.update.base.VoidResult
 import com.tencent.angel.ps.storage.vector.element.IElement
 import com.tencent.angel.spark.models.{PSMatrix, PSVector}
+import com.tencent.angel.pytorch.psf.embedding.{PipelineEmbeddingWithFieldUpdateV2,
+  PipelineEmbeddingWithFieldUpdateV3}
+import com.tencent.angel.pytorch.psf.embedding.PipelineEmbeddingWithFieldUpdateV2.PipelineEmbeddingWithFieldUpdateV2Param
+import com.tencent.angel.pytorch.psf.embedding.PipelineEmbeddingWithFieldUpdateV3.PipelineEmbeddingWithFieldUpdateV3Param
+import com.tencent.angel.pytorch.unsafe.{OneDimFloatArray, TwoDimFloatArray}
+import it.unimi.dsi.fastutil.ints.{Int2IntOpenHashMap, Int2ObjectOpenHashMap}
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap
 
 abstract class AsyncOptim(eta: Double, decay: Double) extends Serializable {
 
@@ -29,6 +36,15 @@ abstract class AsyncOptim(eta: Double, decay: Double) extends Serializable {
   def update(vector: PSVector, offset: Int, grad: Vector) = {
     asyncUpdate(vector, offset, grad).get
   }
+
+  def updateUnsafe(matrix: PSMatrix, offset: Int, rowIds: Array[Int], indices: Array[Int],
+                   grads: com.tencent.angel.pytorch.unsafe.OneDimFloatArray): Unit =
+    UnsafePSOps.update(matrix, rowIds, indices, grads, offset, this)
+
+  def updateNodesUnsafe(matrix: PSMatrix, indices: Array[Long], embeddingDim: Int,
+                        grads: com.tencent.angel.pytorch.unsafe.OneDimFloatArray,
+                        averageDuplicates: Boolean = true): Unit =
+    UnsafePSOps.updateNodes(matrix, indices, embeddingDim, grads, this, averageDuplicates)
 
   def update(matrix: PSMatrix, offset: Int, rowIds: Array[Int], grads: Array[Vector]) = {
     asyncUpdate(matrix, offset, rowIds, grads).get
@@ -49,6 +65,99 @@ abstract class AsyncOptim(eta: Double, decay: Double) extends Serializable {
   }
 
   def asyncUpdate(matrix: PSMatrix, nodeIds: Array[Long], grads: Array[IElement]): Future[VoidResult]
+
+  /** Optimizer payload in the AsyncOptim type namespace. */
+  def getIntParams: Array[Int]
+
+  def getFloatsParams: Array[Float]
+
+  /** Field PSFs keep their historical wire IDs (Adam=2, AdaDelta=3). */
+  private[optim] def fieldEmbeddingIntParams: Array[Int] = {
+    val params = getIntParams.clone()
+    params(params.length - 1) = PipelineEmbeddingWithFieldUpdateV2.fromAsyncOptimType(getType)
+    params
+  }
+
+  private def embeddingUpdatePsf(
+      matrix: PSMatrix,
+      grads: TwoDimFloatArray,
+      index: Int,
+      indices: Long2ObjectOpenHashMap[Int2ObjectOpenHashMap[Array[Int]]],
+      embeddingDim: Int,
+      offset: Int,
+      useRowLevelLock: Boolean,
+      pullVersions: Long2ObjectOpenHashMap[Int2IntOpenHashMap],
+      stalenessBound: Int,
+      stalenessPolicyCode: Int,
+      v3: Boolean): Future[VoidResult] = {
+    if (v3) {
+      val param = new PipelineEmbeddingWithFieldUpdateV3Param(
+        matrix.id, grads, index, indices, offset, embeddingDim,
+        getFloatsParams, fieldEmbeddingIntParams, useRowLevelLock, pullVersions,
+        stalenessBound, stalenessPolicyCode)
+      UnsafePSOps.guardedUpdate(param.access())(matrix.psfUpdate(new PipelineEmbeddingWithFieldUpdateV3(param)))
+    } else {
+      val param = new PipelineEmbeddingWithFieldUpdateV2Param(
+        matrix.id, grads, index, indices, offset, embeddingDim,
+        getFloatsParams, fieldEmbeddingIntParams, useRowLevelLock, pullVersions,
+        stalenessBound, stalenessPolicyCode)
+      UnsafePSOps.guardedUpdate(param.access())(matrix.psfUpdate(new PipelineEmbeddingWithFieldUpdateV2(param)))
+    }
+  }
+
+  /** Batch-wide staleness: pullVersion is the max version seen at pull time. */
+  def asyncUpdate(matrix: PSMatrix,
+                  grads: TwoDimFloatArray,
+                  index: Int,
+                  indices: Long2ObjectOpenHashMap[Int2ObjectOpenHashMap[Array[Int]]],
+                  embeddingDim: Int,
+                  offset: Int,
+                  useRowLevelLock: Boolean,
+                  pullVersion: Int,
+                  stalenessBound: Int,
+                  stalenessPolicyCode: Int): Future[VoidResult] =
+    embeddingUpdatePsf(matrix, grads, index, indices, embeddingDim, offset,
+      useRowLevelLock, null, stalenessBound, stalenessPolicyCode, v3 = false)
+
+  def update(matrix: PSMatrix,
+             grads: TwoDimFloatArray,
+             index: Int,
+             indices: Long2ObjectOpenHashMap[Int2ObjectOpenHashMap[Array[Int]]],
+             embeddingDim: Int,
+             offset: Int,
+             useRowLevelLock: Boolean,
+             pullVersion: Int,
+             stalenessBound: Int,
+             stalenessPolicyCode: Int): VoidResult =
+    asyncUpdate(matrix, grads, index, indices, embeddingDim, offset,
+      useRowLevelLock, pullVersion, stalenessBound, stalenessPolicyCode).get()
+
+  /** Per-(node,field) exact staleness tracking. */
+  def asyncUpdateV3(matrix: PSMatrix,
+                    grads: TwoDimFloatArray,
+                    index: Int,
+                    indices: Long2ObjectOpenHashMap[Int2ObjectOpenHashMap[Array[Int]]],
+                    embeddingDim: Int,
+                    offset: Int,
+                    useRowLevelLock: Boolean,
+                    pullVersions: Long2ObjectOpenHashMap[Int2IntOpenHashMap],
+                    stalenessBound: Int,
+                    stalenessPolicyCode: Int): Future[VoidResult] =
+    embeddingUpdatePsf(matrix, grads, index, indices, embeddingDim, offset,
+      useRowLevelLock, pullVersions, stalenessBound, stalenessPolicyCode, v3 = true)
+
+  def updateV3(matrix: PSMatrix,
+               grads: TwoDimFloatArray,
+               index: Int,
+               indices: Long2ObjectOpenHashMap[Int2ObjectOpenHashMap[Array[Int]]],
+               embeddingDim: Int,
+               offset: Int,
+               useRowLevelLock: Boolean,
+               pullVersions: Long2ObjectOpenHashMap[Int2IntOpenHashMap],
+               stalenessBound: Int,
+               stalenessPolicyCode: Int): VoidResult =
+    asyncUpdateV3(matrix, grads, index, indices, embeddingDim, offset,
+      useRowLevelLock, pullVersions, stalenessBound, stalenessPolicyCode).get()
 
   def getNumSlots(): Int
 

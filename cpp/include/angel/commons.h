@@ -1,29 +1,10 @@
-/*
- * Tencent is pleased to support the open source community by making Angel
- * available.
- *
- * Copyright (C) 2017-2018 THL A29 Limited, a Tencent company. All rights
- * reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License"); you may not
- * use this file except in compliance with the License. You may obtain a copy of
- * the License at
- *
- * https://opensource.org/licenses/Apache-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
- * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
- * License for the specific language governing permissions and limitations under
- * the License.
- *
- */
 //
 // Created by leleyu on 2019-04-08.
 //
 
 #ifndef GRAPH_INTERFACE_COMMONS_H
 #define GRAPH_INTERFACE_COMMONS_H
+
 
 // define torch tensors
 
@@ -67,6 +48,7 @@
   auto _tensor##_acr = _tensor.accessor<float, 2>();
 
 // arrays -> tensors
+
 #define __DEFINE_ARRAY_TENSOR_DIM1(array, dim, type, is_grad) \
   auto array##_tensor = torch::from_blob(array, {dim}, TORCH_OPTION(type, is_grad));
 
@@ -75,6 +57,8 @@
 
 #define DEFINE_ARRAY_TENSOR_DIM2_FLOAT_GRAD(array, dim1, dim2)\
   __DEFINE_ARRAY_TENSOR_DIM2(array, dim1, dim2, torch::kFloat, true)
+
+
 
 // jarrays -> tensors
 #define __DEFINE_JARRAY_TENSOR_DIM1(_jarray, dim, type, is_grad) \
@@ -104,6 +88,18 @@
 
 #define DEFINE_SCALA_TENSOR_DIM_INT32(scala) \
   auto scala##_tensor = torch::from_blob(&scala, {1}, TORCH_OPTION_INT32);
+
+//#define DEFINE_TORCH_TENSOR_ARRAY(_jarray, type) \
+//  auto _jarray##_option = torch::TensorOptions().dtype(type).requires_grad(false); \
+//  auto _jarray##_tensor = torch::from_blob(_jarray##_cptr, {env->GetArrayLength(_jarray)}, _jarray##_option);
+//
+//#define DEFINE_TORCH_TENSOR_ARRAY_GRAD(_jarray, type) \
+//  auto _jarray##_option = torch::TensorOptions().dtype(type).requires_grad(true);\
+//  auto _jarray##_tensor = torch::from_blob(_jarray##_cptr, {env->GetArrayLength(_jarray)}, _jarray##_option);
+//
+//#define DEFINE_TORCH_TENSOR_SCALA(_jprimitive, type) \
+//  auto _jprimitive##_option = torch::TensorOptions().dtype(type).requires_grad(false);\
+//  auto _jprimitive##_tensor = torch::from_blob(&_jprimitive, {1}, _jprimitive##_option);
 
 #define DEFINE_JFLOATARRAY(_carray_ptr, len) \
   jfloatArray _carray_ptr##_jarray = env->NewFloatArray(len); \
@@ -195,4 +191,6 @@
 #define SET_FLOAT_GRAD(jarray) \
   __SET_FLOAT_GRAD(jarray, 0, env->GetArrayLength(jarray));
 
-#endif // GRAPH_INTERFACE_COMMONS_H
+
+
+#endif //GRAPH_INTERFACE_COMMONS_H

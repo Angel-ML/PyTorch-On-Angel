@@ -1,23 +1,3 @@
-/*
- * Tencent is pleased to support the open source community by making Angel
- * available.
- *
- * Copyright (C) 2017-2018 THL A29 Limited, a Tencent company. All rights
- * reserved.
- *
- * Licensed under the Apache License, Version 2.0 (the "License"); you may not
- * use this file except in compliance with the License. You may obtain a copy of
- * the License at
- *
- * https://opensource.org/licenses/Apache-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
- * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
- * License for the specific language governing permissions and limitations under
- * the License.
- *
- */
 //
 // Created by leleyu on 2019-05-05.
 //
@@ -29,6 +9,210 @@
 #include <angel/commons.h>
 #include <angel/timer.h>
 #include <angel/map.h>
+#include <angel/native_mem_stats.h>
+#include <iostream>
+#include <string>
+#include <stdexcept>
+
+namespace {
+void heap_graph_exception(JNIEnv* env, const std::exception& error) {
+  if (env->ExceptionCheck()) return;
+  const char* type = dynamic_cast<const std::invalid_argument*>(&error)
+      ? "java/lang/IllegalArgumentException" : "java/lang/RuntimeException";
+  jclass cls = env->FindClass(type);
+  if (cls != nullptr) {
+    env->ThrowNew(cls, error.what());
+    env->DeleteLocalRef(cls);
+  }
+}
+
+class HeapGraphArrays {
+ public:
+  HeapGraphArrays(JNIEnv* env, jobject params) : env_(env), params_(params) {}
+  ~HeapGraphArrays() {
+    jthrowable pending = env_->ExceptionOccurred();
+    if (pending != nullptr) env_->ExceptionClear();
+    angel::release_array(env_, ptrs, params_);
+    if (pending != nullptr) {
+      env_->Throw(pending);
+      env_->DeleteLocalRef(pending);
+    }
+  }
+  std::vector<std::pair<std::string, void*>> ptrs;
+ private:
+  JNIEnv* env_;
+  jobject params_;
+};
+
+void gatne_heap_type(JNIEnv* env, jobject value, const std::string& key, const char* type) {
+  if (env->ExceptionCheck()) throw std::runtime_error("pending Java exception");
+  jclass cls = env->FindClass(type);
+  bool valid = cls != nullptr && value != nullptr && env->IsInstanceOf(value, cls);
+  if (cls != nullptr) env->DeleteLocalRef(cls);
+  if (!valid) throw std::invalid_argument("invalid GATNE parameter type: " + key);
+}
+
+int gatne_heap_scalar(JNIEnv* env, jobject params, const std::string& key) {
+  jobject value = angel::jni_map_get(env, params, key);
+  gatne_heap_type(env, value, key, "java/lang/Integer");
+  env->DeleteLocalRef(value);
+  int result = angel::jni_map_get_int(env, params, key);
+  if (env->ExceptionCheck()) throw std::runtime_error("cannot read GATNE scalar: " + key);
+  return result;
+}
+
+int gatne_heap_length(JNIEnv* env, jobject params, const std::string& key, const char* type) {
+  jobject value = angel::jni_map_get(env, params, key);
+  gatne_heap_type(env, value, key, type);
+  int length = env->GetArrayLength(static_cast<jarray>(value));
+  env->DeleteLocalRef(value);
+  return length;
+}
+
+std::vector<int> gatne_heap_ints(JNIEnv* env, jobject params, const std::string& key) {
+  int length = gatne_heap_length(env, params, key, "[I");
+  auto array = static_cast<jintArray>(angel::jni_map_get(env, params, key));
+  std::vector<int> values(length);
+  if (length > 0) env->GetIntArrayRegion(array, 0, length, values.data());
+  env->DeleteLocalRef(array);
+  if (env->ExceptionCheck()) throw std::runtime_error("cannot read GATNE dimensions: " + key);
+  return values;
+}
+
+std::vector<int> gatne_heap_rows(JNIEnv* env, jobject params,
+    const std::string& key, const char* outer_type, const char* row_type) {
+  int count = gatne_heap_length(env, params, key, outer_type);
+  auto array = static_cast<jobjectArray>(angel::jni_map_get(env, params, key));
+  std::vector<int> lengths;
+  for (int i = 0; i < count; ++i) {
+    jobject row = env->GetObjectArrayElement(array, i);
+    gatne_heap_type(env, row, key + " row", row_type);
+    lengths.push_back(env->GetArrayLength(static_cast<jarray>(row)));
+    env->DeleteLocalRef(row);
+  }
+  env->DeleteLocalRef(array);
+  return lengths;
+}
+
+int gatne_heap_id_rows(JNIEnv* env, jobject params) {
+  int count = -1;
+  std::vector<int> previous;
+  for (const std::string& key : {std::string("batchIds"), std::string("fieldIds")}) {
+    if (!angel::jni_map_contain(env, params, key)) continue;
+    auto lengths = gatne_heap_rows(env, params, key, "[[I", "[I");
+    if (count >= 0 && previous != lengths)
+      throw std::invalid_argument("GATNE batchIds and fieldIds row shapes differ");
+    count = static_cast<int>(lengths.size());
+    previous = std::move(lengths);
+    if (angel::jni_map_contain(env, params, "batchIds_size") &&
+        gatne_heap_scalar(env, params, "batchIds_size") != count)
+      throw std::invalid_argument("GATNE batchIds_size differs from actual row count");
+    if (angel::jni_map_contain(env, params, "feats") &&
+        gatne_heap_length(env, params, "feats", "[[F") != count)
+      throw std::invalid_argument("GATNE ids and feats type counts differ");
+    for (const std::string& dim : {std::string("feature_dims"), std::string("embedding_dims")}) {
+      if (angel::jni_map_contain(env, params, dim) &&
+          gatne_heap_length(env, params, dim, "[I") != count)
+        throw std::invalid_argument("GATNE ids and dimension counts differ: " + dim);
+    }
+  }
+  return count;
+}
+
+void gatne_heap_preflight(JNIEnv* env, jobject params, bool sparse) {
+  gatne_heap_type(env, params, "params", "java/util/Map");
+  auto lengths = gatne_heap_rows(env, params, "feats", "[[F", "[F");
+  auto feature_dims = gatne_heap_ints(env, params, "feature_dims");
+  auto embedding_dims = gatne_heap_ints(env, params, "embedding_dims");
+  if (lengths.empty() || lengths.size() != feature_dims.size() ||
+      lengths.size() != embedding_dims.size())
+    throw std::invalid_argument("GATNE feature type counts differ");
+  for (size_t i = 0; i < lengths.size(); ++i) {
+    int width = sparse ? embedding_dims[i] : feature_dims[i];
+    if (feature_dims[i] < 0 || embedding_dims[i] < 0 || width < 0 ||
+        (sparse && width == 0) || (width == 0 && lengths[i] != 0) ||
+        (width > 0 && lengths[i] % width != 0))
+      throw std::invalid_argument("invalid GATNE feature row shape");
+  }
+  int batch = gatne_heap_scalar(env, params, "batch_size");
+  int edge_types = gatne_heap_scalar(env, params, "edge_type_num");
+  int context_dim = gatne_heap_scalar(env, params, "context_dim");
+  int negatives = gatne_heap_scalar(env, params, "negative_num");
+  int src_type = gatne_heap_scalar(env, params, "src_type");
+  if (batch <= 0 || edge_types <= 0 || context_dim <= 0 || negatives <= 0 ||
+      src_type < 0 || static_cast<size_t>(src_type) >= lengths.size())
+    throw std::invalid_argument("invalid GATNE scalar dimensions");
+  for (const std::string& key : {std::string("srcs"), std::string("dsts"), std::string("first_edge_type")}) {
+    if (gatne_heap_length(env, params, key, "[J") != batch)
+      throw std::invalid_argument("GATNE batch length differs: " + key);
+  }
+  if (gatne_heap_length(env, params, "context_x", "[F") % context_dim != 0 ||
+      gatne_heap_length(env, params, "negatives", "[J") != static_cast<int64_t>(batch) * negatives ||
+      gatne_heap_length(env, params, "neighbors_type", "[J") != static_cast<int64_t>(edge_types) * batch ||
+      gatne_heap_length(env, params, "neighbors_flag", "[J") != edge_types)
+    throw std::invalid_argument("invalid GATNE context or neighbor shape");
+  auto neighbors = gatne_heap_rows(env, params, "neighbors", "[[J", "[J");
+  auto neighbor_num = gatne_heap_ints(env, params, "neighbor_num");
+  if (neighbors.size() != static_cast<size_t>(edge_types) || neighbors.size() != neighbor_num.size())
+    throw std::invalid_argument("GATNE neighbor type counts differ");
+  for (size_t i = 0; i < neighbors.size(); ++i) {
+    if (neighbor_num[i] < 0 || neighbors[i] != static_cast<int64_t>(batch) * neighbor_num[i])
+      throw std::invalid_argument("invalid GATNE neighbor row shape");
+  }
+  if (angel::jni_map_contain(env, params, "batchIds") != angel::jni_map_contain(env, params, "fieldIds"))
+    throw std::invalid_argument("GATNE batchIds and fieldIds must be supplied together");
+  gatne_heap_id_rows(env, params);
+  if (angel::jni_map_contain(env, params, "feats_dense")) {
+    auto dense = gatne_heap_rows(env, params, "feats_dense", "[[F", "[F");
+    auto dims = gatne_heap_ints(env, params, "feature_dense_dims");
+    if (dense.size() != lengths.size() || dims.size() != lengths.size())
+      throw std::invalid_argument("GATNE dense feature type counts differ");
+    for (size_t i = 0; i < dense.size(); ++i) {
+      if (dims[i] < 0 || (dims[i] == 0 && dense[i] != 0) || (dims[i] > 0 && dense[i] % dims[i] != 0))
+        throw std::invalid_argument("invalid GATNE dense feature row shape");
+    }
+  }
+  gatne_heap_length(env, params, "weights", "[F");
+}
+
+#ifdef LIBTORCH_VERSION_LATEST
+void align_heap_graph(const c10::FunctionSchema& schema, JNIEnv* env, jobject params,
+    std::vector<torch::jit::IValue>& inputs,
+    std::vector<std::pair<std::string, void*>>& input_ptrs) {
+  const auto& args = schema.arguments();
+  size_t first = !args.empty() && args[0].name() == "self" ? 1 : 0;
+  size_t count = args.size() - first;
+  if ((count != 2 && count != 3) || args[first].name() != "x" ||
+      args[first + 1].name() != "edge_index" ||
+      (count == 3 && (args[first + 2].name() != "batch_size" ||
+                     args[first + 2].type()->kind() != c10::TypeKind::IntType))) return;
+  if (inputs.size() != input_ptrs.size())
+    throw std::invalid_argument("graph input pointers are misaligned");
+  const std::string edge = angel::jni_map_contain(env, params, "edge_index")
+      ? "edge_index" : "first_edge_index";
+  std::vector<torch::jit::IValue> aligned;
+  std::vector<std::pair<std::string, void*>> aligned_ptrs;
+  for (const std::string& key : {std::string("x"), edge}) {
+    bool found = false;
+    for (size_t i = 0; i < input_ptrs.size(); ++i) {
+      if (input_ptrs[i].first == key) {
+        aligned.push_back(inputs[i]);
+        aligned_ptrs.push_back(input_ptrs[i]);
+        found = true;
+        break;
+      }
+    }
+    if (!found) throw std::invalid_argument("missing graph argument: " + key);
+  }
+  if (count == 3) {
+    aligned.emplace_back(angel::jni_map_get_int(env, params, "batch_size"));
+    aligned_ptrs.emplace_back("batch_size", nullptr);
+  }
+  inputs.swap(aligned);
+  input_ptrs.swap(aligned_ptrs);
+}
+#endif
+}
 
 /*
  * Class:     com_tencent_angel_pytorch_Torch
@@ -65,6 +249,42 @@ JNIEXPORT void JNICALL Java_com_tencent_angel_pytorch_Torch_destroyPtr
   delete (ptr);
 }
 
+JNIEXPORT void JNICALL Java_com_tencent_angel_pytorch_Torch_train
+  (JNIEnv *env, jclass jcls, jlong jptr) {
+  try {
+    if (jptr == 0) throw std::invalid_argument("null model pointer for train");
+    DEFINE_MODEL_PTR(angel::TorchModel, jptr);
+    ptr->train();
+  } catch (const std::exception &error) {
+    heap_graph_exception(env, error);
+  } catch (...) {
+    if (env->ExceptionCheck()) return;
+    jclass exception = env->FindClass("java/lang/RuntimeException");
+    if (exception != nullptr) {
+      env->ThrowNew(exception, "Unknown native model train failure");
+      env->DeleteLocalRef(exception);
+    }
+  }
+}
+
+JNIEXPORT void JNICALL Java_com_tencent_angel_pytorch_Torch_eval
+  (JNIEnv *env, jclass jcls, jlong jptr) {
+  try {
+    if (jptr == 0) throw std::invalid_argument("null model pointer for eval");
+    DEFINE_MODEL_PTR(angel::TorchModel, jptr);
+    ptr->eval();
+  } catch (const std::exception &error) {
+    heap_graph_exception(env, error);
+  } catch (...) {
+    if (env->ExceptionCheck()) return;
+    jclass exception = env->FindClass("java/lang/RuntimeException");
+    if (exception != nullptr) {
+      env->ThrowNew(exception, "Unknown native model eval failure");
+      env->DeleteLocalRef(exception);
+    }
+  }
+}
+
 /*
  * Class:     com_tencent_angel_pytorch_Torch
  * Method:    getType
@@ -82,6 +302,7 @@ JNIEXPORT jstring JNICALL Java_com_tencent_angel_pytorch_Torch_getType
  * Signature: (J)[I
  */
 JNIEXPORT jintArray JNICALL Java_com_tencent_angel_pytorch_Torch_getMatsSize
+
   (JNIEnv *env, jclass jcls, jlong jptr) {
   DEFINE_MODEL_PTR(angel::TorchModel, jptr);
   auto output = ptr->get_mats_size();
@@ -389,6 +610,21 @@ JNIEXPORT jstring JNICALL Java_com_tencent_angel_pytorch_Torch_getFeatureSplitId
   return env->NewStringUTF(ptr->get_input_split_idxs().data());
 }
 
+/*
+ * Class:     com_tencent_angel_pytorch_Torch
+ * Method:    getParametersIndexByName
+ * Signature: (JLjava/lang/String;)[I
+ */
+JNIEXPORT jintArray JNICALL Java_com_tencent_angel_pytorch_Torch_getParametersIndexByName
+  (JNIEnv *env, jclass jcls, jlong jptr, jstring jname) {
+  DEFINE_MODEL_PTR(angel::TorchModel, jptr);
+  DEFINE_STRING(jname);
+  auto output = ptr->get_parameters_index_by_name(jname_cstr);
+  auto output_ptr = output.data();
+  DEFINE_JINTARRAY(output_ptr, static_cast<jsize>(output.size()));
+  return output_ptr_jarray;
+}
+
 void add_inputs(JNIEnv *env,
                 std::vector<torch::jit::IValue> *inputs,
                 std::vector<std::pair<std::string, void *>> *ptrs,
@@ -520,7 +756,7 @@ JNIEXPORT jfloatArray JNICALL Java_com_tencent_angel_pytorch_Torch_forward
   inputs.emplace_back(training); // 0 represents predicting, 2 represents returning the penultimate layer results
   ptrs.emplace_back(std::make_pair("batch_size", nullptr)); // why adding a nullptr ?
   ptrs.emplace_back(std::make_pair("training", nullptr));
-  
+
   add_input(env, &inputs, &ptrs, jparams, TORCH_OPTION_INT64, "index");
   add_input(env, &inputs, &ptrs, jparams, TORCH_OPTION_INT64, "feats");
   add_input(env, &inputs, &ptrs, jparams, TORCH_OPTION_FLOAT, "values");
@@ -584,6 +820,7 @@ JNIEXPORT jfloatArray JNICALL Java_com_tencent_angel_pytorch_Torch_importance
   release_array(env, ptrs, jparams);
   return output_ptr_jarray;
 }
+
 
 /*
  * Class:     com_tencent_angel_pytorch_Torch
@@ -716,7 +953,7 @@ JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_directBackward
   // data inputs
   inputs.emplace_back(batch_size);
   ptrs.emplace_back(std::make_pair("batch_size", nullptr));
-  
+
   if (angel::jni_map_contain(env, jparams, "index")) {
     add_input(env, &inputs, &ptrs, jparams, TORCH_OPTION_INT64, "index");
   }
@@ -975,27 +1212,42 @@ JNIEXPORT void JNICALL Java_com_tencent_angel_pytorch_Torch_save
 void gcn_add_parameters(JNIEnv *env,
   std::vector<torch::jit::IValue> *inputs,
   std::vector<std::pair<std::string, void *>> *ptrs,
-  jobject jparams, jboolean sparse) {
+  jobject jparams, jboolean sparse, bool isV2 = false) {
   using namespace angel;
 
+  int gatne_id_count = gatne_heap_id_rows(env, jparams);
   const std::vector<std::string> f_keys = {"feats"};
   for (auto f_key: f_keys) {
     if (jni_map_contain(env, jparams, f_key)) {
-      add_input(env, inputs, ptrs, jparams, sparse, f_key, "feature_dims", "embedding_dims");
+      if (isV2) {
+        add_input_v2(env, inputs, ptrs, jparams, sparse, f_key, "feats_len",
+                     "feature_dims", "embedding_dims");
+      } else {
+        add_input(env, inputs, ptrs, jparams, sparse, f_key, "feature_dims",
+                  "embedding_dims");
+      }
     }
   }
 
-  const std::vector<std::string> e_keys = {"edge_indexs"};
+  int edge_len = 2;
+  const std::vector<std::string> e_keys = {"edge_pairs", "edge_indexs"};
   for (auto edge_key: e_keys){
     if (jni_map_contain(env, jparams, edge_key)) {
-      add_input(env, inputs, ptrs, jparams, TORCH_OPTION_INT32, edge_key, 2, 2);
+      if (edge_key == "edge_indexs") {
+        edge_len = jni_map_get_int(env, jparams, "edge_len");
+      }
+      int input_size = 2;
+      if (edge_len != 2) {
+        input_size = 1;
+      }
+      add_input(env, inputs, ptrs, jparams, TORCH_OPTION_INT32, edge_key, input_size, edge_len);
     }
   }
 
   const std::vector<std::string> t_keys = {"edge_types"};
   for (auto t_key: t_keys){
     if (jni_map_contain(env, jparams, t_key)) {
-      add_input(env, inputs, ptrs, jparams, TORCH_OPTION_INT32, t_key, 3, 2);
+      add_input(env, inputs, ptrs, jparams, TORCH_OPTION_INT32, t_key, 3, edge_len);
     }
   }
 
@@ -1306,11 +1558,10 @@ void gcn_add_parameters(JNIEnv *env,
     }
   }
 
-  int batchIds_size = jni_map_get_int(env, jparams, "batchIds_size");
   const std::vector<std::string> id_keys = {"batchIds", "fieldIds"};
   for (auto id_key: id_keys){
     if (jni_map_contain(env, jparams, id_key)) {
-      add_input(env, inputs, ptrs, jparams, TORCH_OPTION_INT32, id_key, 1, batchIds_size);
+      add_input(env, inputs, ptrs, jparams, TORCH_OPTION_INT32, id_key, 1, gatne_id_count);
     }
   }
 
@@ -1318,15 +1569,43 @@ void gcn_add_parameters(JNIEnv *env,
   if (jni_map_contain(env, jparams, agg_key)) {
     int agg_node = jni_map_get_int(env, jparams, agg_key);
     inputs->emplace_back(agg_node);
+    ptrs->emplace_back(agg_key, nullptr);
   }
 
+  if (jni_map_contain(env, jparams, "bucket_fields")) {
+    int bucket_batch_size = jni_map_get_int(env, jparams, "bucket_batch_size");
+    const std::vector<std::string> id_keys = {"bucket_fields"};
+    for (auto id_key: id_keys){
+      if (jni_map_contain(env, jparams, id_key)) {
+        add_input(env, inputs, ptrs, jparams, TORCH_OPTION_INT32, id_key, 1, bucket_batch_size);
+      }
+    }
+  }
+
+  bool has_feats_dense = false;
   if (jni_map_contain(env, jparams, "feature_dense_dims")) {
     const std::vector<std::string> f_keys = {"feats_dense"};
     for (auto f_key: f_keys) {
       if (jni_map_contain(env, jparams, f_key)) {
         add_input(env, inputs, ptrs, jparams, false, f_key, "feature_dense_dims", "embedding_dims");
+        has_feats_dense = true;
       }
     }
+  }
+
+  // add edge_site_types (1D int tensor, one site_type per label edge)
+  if (jni_map_contain(env, jparams, "edge_site_types")) {
+    // When feats_dense (x_dense) is absent but edge_site_types is present,
+    // we must insert a None placeholder to keep positional argument order
+    // aligned with the Python forward_ signature:
+    //   (..., bucket_fields, x_dense, edge_site_types)
+    if (!has_feats_dense) {
+      inputs->emplace_back();  // None for x_dense
+      ptrs->emplace_back("feats_dense", nullptr);
+    }
+    jarray site_types = (jarray) jni_map_get(env, jparams, "edge_site_types");
+    int site_types_num = env->GetArrayLength(site_types);
+    add_input(env, inputs, ptrs, jparams, {site_types_num}, TORCH_OPTION_INT32, "edge_site_types");
   }
 
   int max_node_num;
@@ -1430,32 +1709,66 @@ JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_gcnBackward
   (JNIEnv *env, jclass jcls, jlong jptr, jobject jparams, jboolean sparse) {
   using namespace angel;
   DEFINE_MODEL_PTR(angel::TorchModel, jptr)
-  // build inputs
-  std::vector<torch::jit::IValue> inputs;
-  std::vector<std::pair<std::string, void*>> ptrs;
 
-  gcn_add_parameters(env, &inputs, &ptrs, jparams, sparse);
-  gcn_set_weights(env, ptr, &ptrs, jparams);
-
-  // get targets if defined
-  at::Tensor targets; // undefined targets
-  if (jni_map_contain(env, jparams, "targets")) {
-    jboolean is_copy;
-    jarray jtargets = (jarray) jni_map_get(env, jparams, "targets");
-    void* jtargets_cptr = env->GetPrimitiveArrayCritical(jtargets, &is_copy);
-    targets = torch::from_blob(jtargets_cptr, {env->GetArrayLength(jtargets)}, TORCH_OPTION_FLOAT);
-    ptrs.push_back(std::make_pair("targets", jtargets_cptr));
+  try {
+    HeapGraphArrays arrays(env, jparams);
+    std::vector<torch::jit::IValue> inputs;
+    gcn_add_parameters(env, &inputs, &arrays.ptrs, jparams, sparse);
+    auto input_ptrs = arrays.ptrs;
+#ifdef LIBTORCH_VERSION_LATEST
+    align_heap_graph(ptr->method_schema("forward_"), env, jparams, inputs, input_ptrs);
+#endif
+    gcn_set_weights(env, ptr, &arrays.ptrs, jparams);
+    at::Tensor targets;
+    if (jni_map_contain(env, jparams, "targets")) {
+      jboolean is_copy;
+      jarray jtargets = (jarray) jni_map_get(env, jparams, "targets");
+      void* data = env->GetPrimitiveArrayCritical(jtargets, &is_copy);
+      arrays.ptrs.emplace_back("targets", data);
+      targets = torch::from_blob(data, {env->GetArrayLength(jtargets)}, TORCH_OPTION_FLOAT);
+    }
+    ptr->zero_grad();
+    auto loss = ptr->backward(inputs, targets);
+    gcn_set_grads(env, ptr, arrays.ptrs, jparams);
+    if (sparse) set_grads(env, inputs, input_ptrs, jparams);
+    return loss;
+  } catch (const std::exception& error) {
+    heap_graph_exception(env, error);
+    return 0.0f;
   }
+}
 
-  ptr->zero_grad();
-  auto loss = ptr->backward(inputs, targets);
-  gcn_set_grads(env, ptr, ptrs, jparams);
-  if (sparse) {
-    set_grads(env, inputs, ptrs, jparams);
+JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_gcnBackwardV2
+  (JNIEnv *env, jclass jcls, jlong jptr, jobject jparams, jboolean sparse) {
+  using namespace angel;
+  DEFINE_MODEL_PTR(angel::TorchModel, jptr)
+
+  try {
+    HeapGraphArrays arrays(env, jparams);
+    std::vector<torch::jit::IValue> inputs;
+    gcn_add_parameters(env, &inputs, &arrays.ptrs, jparams, sparse, true);
+    auto input_ptrs = arrays.ptrs;
+#ifdef LIBTORCH_VERSION_LATEST
+    align_heap_graph(ptr->method_schema("forward_"), env, jparams, inputs, input_ptrs);
+#endif
+    gcn_set_weights(env, ptr, &arrays.ptrs, jparams);
+    at::Tensor targets;
+    if (jni_map_contain(env, jparams, "targets")) {
+      jboolean is_copy;
+      jarray jtargets = (jarray) jni_map_get(env, jparams, "targets");
+      void* data = env->GetPrimitiveArrayCritical(jtargets, &is_copy);
+      arrays.ptrs.emplace_back("targets", data);
+      targets = torch::from_blob(data, {env->GetArrayLength(jtargets)}, TORCH_OPTION_FLOAT);
+    }
+    ptr->zero_grad();
+    auto loss = ptr->backward(inputs, targets);
+    gcn_set_grads(env, ptr, arrays.ptrs, jparams);
+    set_grads(env, inputs, input_ptrs, jparams);
+    return loss;
+  } catch (const std::exception& error) {
+    heap_graph_exception(env, error);
+    return 0.0f;
   }
-
-  release_array(env, ptrs, jparams);
-  return loss;
 }
 
 /*
@@ -1466,31 +1779,59 @@ JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_gcnBackward
 JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_gatneBackward
         (JNIEnv *env, jclass jcls, jlong jptr, jobject jparams, jboolean sparse) {
     using namespace angel;
-    DEFINE_MODEL_PTR(angel::TorchModel, jptr)
-    // build inputs
-    std::vector<torch::jit::IValue> inputs;
-    std::vector<std::pair<std::string, void*>> ptrs;
+    if (env->ExceptionCheck()) return 0.0f;
+    try {
+        if (jptr == 0) throw std::invalid_argument("null GATNE model pointer");
+        gatne_heap_preflight(env, jparams, sparse);
+        DEFINE_MODEL_PTR(angel::TorchModel, jptr)
+        HeapGraphArrays arrays(env, jparams);
+        std::vector<torch::jit::IValue> inputs;
+        gcn_add_parameters(env, &inputs, &arrays.ptrs, jparams, sparse);
+        if (!jni_map_contain(env, jparams, "batchIds") &&
+            jni_map_contain(env, jparams, "feats_dense")) {
+#ifdef LIBTORCH_VERSION_LATEST
+            const auto& args = ptr->method_schema("forward_").arguments();
+            for (const std::string& name : {std::string("batch_ids"), std::string("field_ids")}) {
+                bool optional = false;
+                for (const auto& arg : args) {
+                    if (arg.name() == name && arg.default_value() && arg.default_value()->isNone())
+                        optional = true;
+                }
+                if (!optional) throw std::invalid_argument("GATNE schema has no None default: " + name);
+            }
+#endif
+            for (size_t i = 0; i < arrays.ptrs.size(); ++i) {
+                if (arrays.ptrs[i].first == "feats_dense") {
+                    inputs.insert(inputs.begin() + i, 2, torch::jit::IValue());
+                    arrays.ptrs.insert(arrays.ptrs.begin() + i,
+                        {{"batchIds", nullptr}, {"fieldIds", nullptr}});
+                    break;
+                }
+            }
+        }
+        if (gatne_heap_length(env, jparams, "weights", "[F") != ptr->get_parameters_total_size())
+            throw std::invalid_argument("GATNE weight length does not match model parameters");
+        gcn_set_weights(env, ptr, &arrays.ptrs, jparams);
 
-    gcn_add_parameters(env, &inputs, &ptrs, jparams, sparse);
-    gcn_set_weights(env, ptr, &ptrs, jparams);
-
-    // get targets if defined
-    at::Tensor dsts; // undefined targets
-    if (jni_map_contain(env, jparams, "dsts")) {
         jboolean is_copy;
         jarray jtargets = (jarray) jni_map_get(env, jparams, "dsts");
-        void* jtargets_cptr = env->GetPrimitiveArrayCritical(jtargets, &is_copy);
-        dsts = torch::from_blob(jtargets_cptr, {env->GetArrayLength(jtargets)}, TORCH_OPTION_INT64);
-        ptrs.push_back(std::make_pair("dsts", jtargets_cptr));
+        void* data = env->GetPrimitiveArrayCritical(jtargets, &is_copy);
+        arrays.ptrs.emplace_back("dsts", data);
+        if (data == nullptr) throw std::runtime_error("cannot acquire GATNE dsts");
+        auto dsts = torch::from_blob(data, {env->GetArrayLength(jtargets)}, TORCH_OPTION_INT64);
+        ptr->zero_grad();
+        auto loss = ptr->backward(inputs, dsts);
+        gcn_set_grads(env, ptr, arrays.ptrs, jparams);
+        set_grads(env, inputs, arrays.ptrs, jparams);
+        return loss;
+    } catch (const std::exception& error) {
+        heap_graph_exception(env, error);
+        return 0.0f;
+    } catch (...) {
+        if (!env->ExceptionCheck())
+            heap_graph_exception(env, std::runtime_error("unknown GATNE native failure"));
+        return 0.0f;
     }
-
-    ptr->zero_grad();
-    auto loss = ptr->backward(inputs, dsts);
-    gcn_set_grads(env, ptr, ptrs, jparams);
-    set_grads(env, inputs, ptrs, jparams);
-
-    release_array(env, ptrs, jparams);
-    return loss;
 }
 
 /*
@@ -1573,29 +1914,38 @@ JNIEXPORT jobject JNICALL Java_com_tencent_angel_pytorch_Torch_gcnExecMethod
   (JNIEnv *env, jclass jcls, jlong jptr, jstring jmethod, jobject jparams, jboolean sparse) {
   using namespace angel;
   DEFINE_MODEL_PTR(angel::TorchModel, jptr);
-  // build inputs
-  std::vector<torch::jit::IValue> inputs;
-  std::vector<std::pair<std::string, void *>> ptrs;
-
-  gcn_add_parameters(env, &inputs, &ptrs, jparams, sparse);
-  gcn_set_weights(env, ptr, &ptrs, jparams);
-
-  const char* method = env->GetStringUTFChars(jmethod, 0);
-  auto output = ptr->exec_method(method, inputs).toTensor();
-  env->ReleaseStringUTFChars(jmethod, method);
-
-  jarray joutput;
-  if (output.dtype().id() == caffe2::TypeIdentifier::Get<float>()) {
-    joutput = env->NewFloatArray(output.numel());
-    env->SetFloatArrayRegion((jfloatArray)joutput, 0, output.numel(), output.data<float>());
-  } else if (output.dtype().id() == caffe2::TypeIdentifier::Get<int64_t>()) {
-    joutput = env->NewLongArray(output.numel());
-    env->SetLongArrayRegion((jlongArray)joutput, 0, output.numel(), output.data<int64_t>());
-  } else
-    throw std::logic_error("the dtype for predict should be float or int64");
-
-  release_array(env, ptrs, jparams);
-  return joutput;
+  const char* method = nullptr;
+  try {
+    HeapGraphArrays arrays(env, jparams);
+    std::vector<torch::jit::IValue> inputs;
+    gcn_add_parameters(env, &inputs, &arrays.ptrs, jparams, sparse);
+    auto input_ptrs = arrays.ptrs;
+    if (jmethod == nullptr) throw std::invalid_argument("null graph method name");
+    method = env->GetStringUTFChars(jmethod, nullptr);
+    if (method == nullptr) throw std::runtime_error("cannot read graph method name");
+#ifdef LIBTORCH_VERSION_LATEST
+    align_heap_graph(ptr->method_schema(method), env, jparams, inputs, input_ptrs);
+#endif
+    gcn_set_weights(env, ptr, &arrays.ptrs, jparams);
+    auto output = ptr->exec_method(method, inputs).toTensor();
+    env->ReleaseStringUTFChars(jmethod, method);
+    method = nullptr;
+    jarray joutput;
+    if (output.dtype().id() == caffe2::TypeIdentifier::Get<float>()) {
+      joutput = env->NewFloatArray(output.numel());
+      env->SetFloatArrayRegion((jfloatArray)joutput, 0, output.numel(), output.data<float>());
+    } else if (output.dtype().id() == caffe2::TypeIdentifier::Get<int64_t>()) {
+      joutput = env->NewLongArray(output.numel());
+      env->SetLongArrayRegion((jlongArray)joutput, 0, output.numel(), output.data<int64_t>());
+    } else {
+      throw std::logic_error("the dtype for predict should be float or int64");
+    }
+    return joutput;
+  } catch (const std::exception& error) {
+    if (method != nullptr) env->ReleaseStringUTFChars(jmethod, method);
+    heap_graph_exception(env, error);
+    return nullptr;
+  }
 }
 
 /*
@@ -1662,6 +2012,7 @@ JNIEXPORT jfloatArray JNICALL Java_com_tencent_angel_pytorch_Torch_getMatsParame
    return array;
 }
 
+
 /*
  * Class:     com_tencent_angel_pytorch_Torch
  * Method:    gcnSave
@@ -1678,4 +2029,15 @@ JNIEXPORT void JNICALL Java_com_tencent_angel_pytorch_Torch_gcnSave
   ptr->save(path);
   env->ReleaseStringUTFChars(jpath, path);
   release_array(env, ptrs, jparams);
+}
+
+/*
+ * Class:     com_tencent_angel_pytorch_Torch
+ * Method:    nativeMemStats
+ * Signature: ()Ljava/lang/String;
+ */
+JNIEXPORT jstring JNICALL Java_com_tencent_angel_pytorch_Torch_nativeMemStats
+  (JNIEnv *env, jclass jcls) {
+  std::string stats = angel::nativeMemStats();
+  return env->NewStringUTF(stats.c_str());
 }

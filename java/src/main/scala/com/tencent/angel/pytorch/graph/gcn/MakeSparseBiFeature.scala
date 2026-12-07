@@ -34,19 +34,9 @@ object MakeSparseBiFeature {
       case biModel: BiSAGEPSModel => biModel.getFeatures(keys, graphType)
       case gnnModel : GNNPSModel => gnnModel.getFeatures(keys)
     }
-    //    println(s"numKeys vs numHasFeatures: ${keys.length} vs ${features.size()}")
-    val temp = features.keySet().toLongArray
-    //    assert(features.size() == keys.length)
-    features.get(temp(0)).getStorage match {
-      case _: IntFloatDenseVectorStorage =>
-        (makeFeatures(index, featureDim, features), null, null)
-      case _: IntFloatSortedVectorStorage =>
-        if (fieldNum > 0) {
-          makeSparseFeatures(index, featureDim, model, graphType, features, params, fieldNum, fieldMultiHot)
-        } else {
-          (makeFeatures(index, featureDim, features), null, null)
-        }
-    }
+    if (fieldNum > 0)
+      makeSparseFeatures(index, featureDim, model, graphType, features, params, fieldNum, fieldMultiHot)
+    else (makeFeatures(index, featureDim, features), null, null)
   }
   
   def makeFeatures_(index: Long2IntOpenHashMap, featureDim: Int,
@@ -123,7 +113,7 @@ object MakeSparseBiFeature {
       case biModel: BiSAGEPSModel => biModel.sampleFeatures(size, graphType)
       case gnnModel : GNNPSModel => gnnModel.sampleFeatures(size)
     }
-    if (fieldNum < 0) {
+    if (fieldNum <= 0) {
       for (idx <- 0 until size){
         val f = if (features(idx) != null) features(idx) else {
           if (dataFormat == "dense") {
@@ -157,8 +147,9 @@ object MakeSparseBiFeature {
 
     keys.foreach{ key =>
       val feat = features.get(key)
-      if (feat != null) {
+      if (feat != null && feat.size() > 0) {
         val f = feat.getStorage
+        require(f.size() >= oneHotFieldNum, "Feature fields shorter than configured field count")
         val indices = f.getIndices
         val value = f.getValues
         var i = 0
@@ -193,7 +184,29 @@ object MakeSparseBiFeature {
       }
     }
 
+    if (GraphUnsafeBatch.building) {
+      val ids = featIds.toIntArray
+      val embeddings = GraphUnsafeBatch.sparseFeatures(model, graphType, ids, values.toFloatArray)
+      val dim = GraphUnsafeBatch.embeddingDimension(model, graphType)
+      if (params != null) {
+        val dimKey = model match {
+          case _: SparseBiSAGEPSModel => if (graphType == 0) "u_embedding_dim" else "i_embedding_dim"
+          case _: SparseGNNPSModel => "embedding_dim"
+          case _: EmbeddingGNNPSModel => "__unsafe_embedding_dim"
+        }
+        params.put(dimKey, Int.box(dim))
+      }
+      return (embeddings, batchIds.toIntArray, fieldIds.toIntArray)
+    }
+
     val pulledEmbeddings = model match {
+      case embeddingModel: EmbeddingGNNPSModel => {
+        val embedding = embeddingModel.getEmbedding(feats2pull.toIntArray, graphType)
+        if (params != null) {
+          params.put(graphType + "Feats", featIds.toIntArray.map(_.toLong))
+        }
+        embedding
+      }
       case biModel: SparseBiSAGEPSModel => {
         val embedding = biModel.getEmbedding(feats2pull.toIntArray, graphType)
         if (params != null) {
@@ -202,6 +215,7 @@ object MakeSparseBiFeature {
             else ("pulledIEmbedding", "iFeats", "i_embedding_dim")
           params.put(embedName, embedding)
           params.put(featsName, featIds.toIntArray)
+          params.put(s"__unsafe_${featsName}_coefficients", values.toFloatArray)
           params.put(embedDim, new Integer(embedding.length))
         }
         embedding
@@ -212,6 +226,7 @@ object MakeSparseBiFeature {
           val (embedName, featsName, embedDim) = ("pulledEmbedding", "feats", "embedding_dim")
           params.put(embedName, embedding)
           params.put(featsName, featIds.toIntArray)
+          params.put("__unsafe_x_coefficients", values.toFloatArray)
           params.put(embedDim, new Integer(embedding.length))
         }
         embedding
@@ -236,39 +251,66 @@ object MakeSparseBiFeature {
     val oneHotFieldNum = if (isMulti) fieldNum - 1 else fieldNum
     val feats2pull = new IntOpenHashSet()
     var idx = 0
+    def add(field: Int, feat: Int, coefficient: Float): Unit = {
+      batchIds.add(idx)
+      fieldIds.add(field)
+      featIds.add(feat)
+      values.add(coefficient)
+      feats2pull.add(feat)
+    }
     for (feature <- features) {
-      val f = if (feature == null) {
-        new IntFloatVector(featureDim, new IntFloatSortedVectorStorage(featureDim))
-      } else feature
-
-      val indices = f.getStorage.getIndices
-      val value = f.getStorage.getValues
-      var i = 0
-
-      while (i < oneHotFieldNum) {
-        batchIds.add(idx)
-        fieldIds.add(i)
-        featIds.add(indices(i))
-        values.add(value(i))
-        feats2pull.add(indices(i))
-        i += 1
-      }
-      if (i < f.size()) {
-        for (j <- (i until f.size())) {
-          batchIds.add(idx)
-          fieldIds.add(i)
-          featIds.add(indices(j))
-          values.add(value(j))
-          feats2pull.add(indices(j))
+      if (feature == null || feature.size() == 0) {
+        var field = 0
+        while (field < fieldNum) {
+          add(field, 0, 0f)
+          field += 1
         }
-        i += 1
+      } else {
+        val storage = feature.getStorage
+        require(storage.size() >= oneHotFieldNum, "Sampled feature fields shorter than configured field count")
+        val indices = storage.getIndices
+        val value = storage.getValues
+        var i = 0
+        while (i < storage.size()) {
+          add(math.min(i, oneHotFieldNum), indices(i), value(i))
+          i += 1
+        }
       }
       idx += 1
     }
 
+    if (GraphUnsafeBatch.building) {
+      val ids = featIds.toIntArray
+      val embeddings = GraphUnsafeBatch.sparseFeatures(model, graphType, ids, values.toFloatArray)
+      val dim = GraphUnsafeBatch.embeddingDimension(model, graphType)
+      if (params != null) {
+        val dimKey = model match {
+          case _: SparseBiSAGEPSModel => if (graphType == 0) "u_embedding_dim" else "i_embedding_dim"
+          case _: SparseGNNPSModel => "embedding_dim"
+          case _: EmbeddingGNNPSModel => "__unsafe_embedding_dim"
+        }
+        params.put(dimKey, Int.box(dim))
+      }
+      return (embeddings, batchIds.toIntArray, fieldIds.toIntArray)
+    }
+
     val pulledEmbeddings = model match {
+      case embeddingModel: EmbeddingGNNPSModel => {
+        val embedding = embeddingModel.getEmbedding(feats2pull.toIntArray, graphType)
+        if (params != null) {
+          params.put(graphType + "Feats", featIds.toIntArray.map(_.toLong))
+        }
+        embedding
+      }
       case biModel: SparseBiSAGEPSModel => {
-        biModel.getEmbedding(feats2pull.toIntArray, graphType)
+        if (params != null) {
+          val featsName = if (graphType == 0) "neg_uFeats" else "neg_iFeats"
+          params.put(featsName, featIds.toIntArray)
+          params.put(s"__unsafe_${featsName}_coefficients", values.toFloatArray)
+        }
+        if (feats2pull.isEmpty) Array.fill[Vector](biModel.embeddingSize(graphType))(
+          com.tencent.angel.ml.math2.VFactory.sparseFloatVector(0))
+        else biModel.getEmbedding(feats2pull.toIntArray, graphType)
       }
       case gnnModel : SparseGNNPSModel => {
         gnnModel.getEmbedding(feats2pull.toIntArray)

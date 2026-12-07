@@ -68,9 +68,9 @@ class HGATConv(torch.jit.ScriptModule):
         self.batchnorm = torch.nn.BatchNorm1d(heads * out_channels)
 
         if bias and concat:
-            self.bias = Parameter(torch.Tensor(heads * out_channels))
+            self.bias = Parameter(torch.zeros(heads * out_channels))
         elif bias and not concat:
-            self.bias = Parameter(torch.Tensor(out_channels))
+            self.bias = Parameter(torch.zeros(out_channels))
         else:
             self.register_parameter('bias', None)
 
@@ -112,7 +112,11 @@ class HGATConv(torch.jit.ScriptModule):
             .view(-1, self.heads * self.out_channels)
         out = out + u_origin
 
-        out = self.batchnorm(out)
+        if self.training and out.size(0) == 1:
+            out = F.batch_norm(out, self.batchnorm.running_mean, self.batchnorm.running_var,
+                               self.batchnorm.weight, self.batchnorm.bias, False, 0.0, self.batchnorm.eps)
+        else:
+            out = self.batchnorm(out)
 
         if self.act:
             out = self.parametric_relu(out)

@@ -73,20 +73,20 @@ class DGIPartition(index: Int,
                  numSample: Int,
                  fieldNum: Int,
                  fieldMultiHot: Boolean,
-                 trainRatio: Float): (Double, Long, Int) = {
+                 trainRatio: Float): (Double, Long, Int) = model.withWeightsGradAccumulation(optim) {
     val batchIterator = sampleTrainData(keys.indices.toArray, trainRatio).sliding(batchSize, batchSize)
     var lossSum = 0.0
     TorchModel.setPath(torchModelPath)
     val torch = TorchModel.get()
     var numStep = 0
-    while (batchIterator.hasNext) {
-      val batch = batchIterator.next().toArray
-      val loss = trainBatch(batch, model, featureDim, optim, numSample, torch, fieldNum, fieldMultiHot)
-      lossSum += loss * batch.length
-      numStep += 1
-    }
-
-    TorchModel.put(torch)
+    try {
+      while (batchIterator.hasNext) {
+        val batch = batchIterator.next().toArray
+        val loss = trainBatch(batch, model, featureDim, optim, numSample, torch, fieldNum, fieldMultiHot)
+        lossSum += loss * batch.length
+        numStep += 1
+      }
+    } finally TorchModel.put(torch)
     (lossSum, keys.length, numStep)
   }
 
@@ -98,6 +98,11 @@ class DGIPartition(index: Int,
                  torch: TorchModel,
                  fieldNum: Int,
                  fieldMultiHot: Boolean): Double = {
+    if (GraphUnsafeBatch.enabled) {
+      return GraphUnsafeBatch.train(model, torch, fieldNum > 0, optim, false, null) {
+        makeParams(batchIdx, numSample, featureDim, model, true, fieldNum, fieldMultiHot)
+      }._1
+    }
     val param = makeParams(batchIdx, numSample, featureDim, model, true, fieldNum, fieldMultiHot)
     val weights = model.readWeights()
     param.put("weights", weights)

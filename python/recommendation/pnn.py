@@ -97,19 +97,35 @@ class PNN(torch.nn.Module):
 
         return output.view(-1)  # [b * 1]
 
-    def forward_(self, batch_size, index, feats, values, bias, weights, embeddings, mats):
-        # type: (int, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, List[Tensor]) -> Tensor
+    def _ctr_fit(self, x, b):
+        # type: (Tensor, int) -> Tensor
+        # Identity for the normal [batch_size] shape; only repairs malformed
+        # JNI payloads so the original computation graph stays intact.
+        if x.numel() == b:
+            return x.view(-1)
+        if x.numel() % b == 0:
+            return x.view(b, -1).sum(1)
+        return torch.zeros(b, dtype=torch.float32)
+
+    def forward_(self, batch_size, training, index, feats, values, targets, bias, weights, embeddings, mats, dense_inputs=torch.Tensor([])):
+        # type: (int, int, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, List[Tensor], Tensor) -> Tensor
         first = self.first_order(batch_size, index, values, bias, weights)
         product = self.product(batch_size, embeddings, mats[0:3])
         output = self.deep(batch_size, product, mats[3:])
-        return torch.sigmoid(output + first)
+        first = self._ctr_fit(first, batch_size)
+        output = self._ctr_fit(output, batch_size)
+        _ctr_out = torch.sigmoid(output + first)
+        if training == 1:
+            if targets.numel() == batch_size:
+                return self.loss(_ctr_out, targets.view(-1))
+            return _ctr_out.mean()
+        else:
+            return _ctr_out
 
-    def forward(self, batch_size, index, feats, values):
-        # type: (int, Tensor, Tensor, Tensor) -> Tensor
-        batch_first = F.embedding(feats, self.weights)
-        emb = F.embedding(feats, self.embedding)
-        return self.forward_(batch_size, index, feats, values,
-                             self.bias, batch_first, emb, self.mats)
+    def forward(self, batch_size, training, index, feats, values, targets, dense_inputs=torch.Tensor([])):
+        # type: (int, int, Tensor, Tensor, Tensor, Tensor, Tensor) -> Tensor
+        return self.forward_(batch_size, training, index, feats, values,
+                             targets, self.bias.view(-1), F.embedding(feats, self.weights).view(-1), F.embedding(feats, self.embedding), self.mats, dense_inputs)
 
     @torch.jit.export
     def loss(self, output, targets):

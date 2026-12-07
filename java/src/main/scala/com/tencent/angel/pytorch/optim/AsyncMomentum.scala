@@ -62,4 +62,8 @@ class AsyncMomentum(eta: Double, decay: Double, momentum: Double = 0.9)
   override def toString: String = s"AsyncMomentum ${super.toString}"
 
   override def getMomentum: Float = momentum.toFloat
+
+  override def getIntParams: Array[Int] = Array[Int](getType)
+
+  override def getFloatsParams: Array[Float] = Array[Float](getCurrentEta.toFloat, getMomentum)
 }

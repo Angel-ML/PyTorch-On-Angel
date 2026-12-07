@@ -112,22 +112,11 @@ object MakeEdgeIndex {
                               numSample: Int,
                               model: GNNPSModel,
                               useSecondOrder: Boolean): (Array[Long], Array[Long]) = {
-    if (!useSecondOrder) {
-      val edgeIndex = makeEdgeIndex(batchIdx, keys, indptr, neighbors,
-        srcs, dsts, batchKeys, index, numSample)
-      (edgeIndex, null)
-    } else {
-      val (first, firstKeys) = makeFirstOrderEdgeIndexForAllEdge(
-        batchIdx, keys, indptr, neighbors,
-        srcs, dsts, batchKeys, index, numSample)
-
-      if (firstKeys.size() == 0) // for nodes without out-edges
-        return (first, first)
-
-      val second = makeSecondOrderEdgeIndex(batchKeys, firstKeys,
-        srcs, dsts, index, model, numSample)
-      (first, second)
-    }
+    val (first, firstKeys) = makeFirstOrderEdgeIndexForAllEdge(
+      batchIdx, keys, indptr, neighbors, srcs, dsts, batchKeys, index, numSample)
+    if (!useSecondOrder) (first, null)
+    else if (firstKeys.isEmpty || numSample == 0) (first, first)
+    else (first, makeSecondOrderEdgeIndex(batchKeys, firstKeys, srcs, dsts, index, model, numSample))
   }
 
 
@@ -342,12 +331,16 @@ object MakeEdgeIndex {
       srcs.add(keyIndex) // add self-loop
       dsts.add(keyIndex)
       val len = indptr(idx + 1) - indptr(idx)
-      if (len > numSample)
-        LongArrays.shuffle(neighbors, indptr(idx), indptr(idx + 1), random)
       val size = if (numSample < 0) len else math.min(len, numSample)
-      var j = indptr(idx)
-      while (j < indptr(idx) + size) {
-        val n = neighbors(j)
+      val sampled = if (size > 0 && size < len) {
+        val copy = java.util.Arrays.copyOfRange(neighbors, indptr(idx), indptr(idx + 1))
+        LongArrays.shuffle(copy, random)
+        copy
+      } else neighbors
+      val start = if (sampled eq neighbors) indptr(idx) else 0
+      var j = start
+      while (j < start + size) {
+        val n = sampled(j)
         if (!batchKeys.contains(n))
           firstKeys.add(n)
         if (!index.containsKey(n))

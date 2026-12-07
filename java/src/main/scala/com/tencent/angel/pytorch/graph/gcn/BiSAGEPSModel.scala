@@ -225,18 +225,49 @@ class BiSAGEPSModel(userGraph: PSMatrix,
     val graph = if (graphType == 0) userGraph else itemGraph   // choose userGraph or itemGraph
     val features = new Array[IElement](batchFeatures.length)
     for (i <- features.indices) {
-      features(i) = new Feature(batchFeatures(i))
+      features(i) = FeatureCompat.encode(batchFeatures(i))
     }
 
-    val func = new InitNodeFeats(new GeneralInitParam(graph.id, batchKeys, features))
+    val func = new InitNodeFeats(new com.tencent.angel.graph.client.psf.init.initnodefeats.InitNodeFeatureParam(graph.id, batchKeys, features, FeatureKeyType.INT))
     graph.asyncPsfUpdate(func).get()
     println(s"init ${batchKeys.length} node features")
   }
 
+  /**
+   * Compact storage path aligned with the internal `BiSAGEPSModel.initNodeFeaturesByBatch`:
+   * accepts already-compacted `Feature` objects and an explicit keyType, and
+   * serialises them straight to `GraphNode.feats` without an IntFloatVector
+   * round-trip. Enables `short[fieldNum]` / `values=null` / `ptrs` /
+   * dense+sparse / LONG-key layouts on PS.
+   */
+  def initNodeFeaturesCompact(keys: Array[Long], features: Array[Feature],
+                              graphType: Int, numBatch: Int,
+                              keyType: FeatureKeyType = FeatureKeyType.INT): Unit = {
+    val step = if (keys.length > numBatch) keys.length / numBatch else 1
+    assert(step > 0)
+    var start = 0
+    while (start < keys.length) {
+      val end = math.min(start + step, keys.length)
+      initNodeFeaturesCompactByBatch(keys.slice(start, end), features.slice(start, end),
+        graphType, keyType)
+      start += step
+    }
+  }
+
+  def initNodeFeaturesCompactByBatch(batchKeys: Array[Long], batchFeatures: Array[Feature],
+                                     graphType: Int, keyType: FeatureKeyType): Unit = {
+    val graph = if (graphType == 0) userGraph else itemGraph
+    val elems = new Array[IElement](batchFeatures.length)
+    for (i <- elems.indices) elems(i) = FeatureCompat.encodeFeature(batchFeatures(i))
+    val func = new InitNodeFeats(new com.tencent.angel.graph.client.psf.init.initnodefeats.InitNodeFeatureParam(
+      graph.id, batchKeys, elems, keyType))
+    graph.asyncPsfUpdate(func).get()
+  }
+
   def sampleNeighbors(keys: Array[Long], count: Int, graphType: Int): Long2ObjectOpenHashMap[Array[Long]] = {
     val graph = if (graphType == 0) userGraph else itemGraph   // choose userGraph or itemGraph
-    graph.psfGet(new SampleNeighbor(new SampleNeighborParam(graph.id, keys, count)))
-      .asInstanceOf[SampleNeighborResult].getNodeIdToSampleNeighbors
+    FeatureCompat.neighbors(graph.psfGet(new SampleNeighbor(new SampleNeighborParam(graph.id, keys, count, NeighborStorageType.LONGARRAY)))
+      .asInstanceOf[SampleNeighborResult].getNodeIdToSampleNeighbors)
   }
 
   def sampleNeighborsWithType(keys: Array[Long],
@@ -249,9 +280,9 @@ class BiSAGEPSModel(userGraph: PSMatrix,
       throw new InvalidParameterException("Sample with type only support type: NODE, EDGE and NODE_AND_EDGE");
     }
     val result = graph.psfGet(
-      new SampleNeighborWithType(new SampleNeighborWithTypeParam(graph.id, keys, count, sampleType)))
+      new SampleNeighborWithType(new SampleNeighborWithTypeParam(graph.id, keys, count, sampleType, NeighborStorageType.LONGARRAY)))
       .asInstanceOf[SampleNeighborResultWithType]
-    (result.getNodeIdToSampleNeighbors, result.getNodeIdToSampleNeighborsType, result.getNodeIdToSampleEdgeType)
+    (FeatureCompat.neighbors(result.getNodeIdToSampleNeighbors), result.getNodeIdToSampleNeighborsType, result.getNodeIdToSampleEdgeType)
   }
 
   def sampleNeighborsWithTypeWithFilter(nodeIds: Array[Long], filterWithNeighKeys: Array[Long],
@@ -266,14 +297,26 @@ class BiSAGEPSModel(userGraph: PSMatrix,
     val result = graph.psfGet(
       new SampleNeighborWithFilter(
         new SampleNeighborWithFilterParam(
-          graph.id, nodeIds, count, sampleType, filterWithNeighKeys, filterWithoutNeighKeys)))
+          graph.id, nodeIds, count, sampleType, filterWithNeighKeys, filterWithoutNeighKeys, NeighborStorageType.LONGARRAY)))
       .asInstanceOf[SampleNeighborResultWithType]
-    (result.getNodeIdToSampleNeighbors, result.getNodeIdToSampleNeighborsType, result.getNodeIdToSampleEdgeType)
+    (FeatureCompat.neighbors(result.getNodeIdToSampleNeighbors), result.getNodeIdToSampleNeighborsType, result.getNodeIdToSampleEdgeType)
   }
 
-  def getFeatures(keys: Array[Long], graphType: Int): Long2ObjectOpenHashMap[IntFloatVector] = {
-    val graph = if (graphType == 0) userGraph else itemGraph   // choose userGraph or itemGraph
-    graph.psfGet(new GetNodeFeats(new GetNodeAttrsParam(graph.id, keys)))
+  /** Routes through the INTERNAL GetMultiNodeFeatsV2 PSF via getFeaturesRaw. */
+  def getFeatures(keys: Array[Long], graphType: Int): Long2ObjectOpenHashMap[IntFloatVector] =
+    FeatureCompat.decodeMap(getFeaturesRaw(keys, graphType))
+
+  /**
+   * Same PS request, but exposes the raw `Feature` map. The V3 path only needs
+   * each node's float values and writes them straight into off-heap storage,
+   * so `FeatureCompat.decodeMap` (a second map plus one IntFloatVector wrapper
+   * per node) is pure overhead there. Wire format is unchanged.
+   */
+  def getFeaturesRaw(keys: Array[Long], graphType: Int): Long2ObjectOpenHashMap[com.tencent.angel.graph.data.Feature] = {
+    val graph = if (graphType == 0) userGraph else itemGraph
+    if (com.tencent.angel.pytorch.optim.InternalPSOps.enabled)
+      com.tencent.angel.pytorch.optim.InternalPSOps.getFeaturesRaw(graph, keys)
+    else graph.psfGet(new GetNodeFeats(new GetNodeAttrsParam(graph.id, keys)))
       .asInstanceOf[GetNodeFeatsResult].getnodeIdToFeats
   }
 
@@ -284,7 +327,8 @@ class BiSAGEPSModel(userGraph: PSMatrix,
     val graph = if (graphType == 0) userGraph else itemGraph   // choose userGraph or itemGraphs
     while (start < size) {
       val func = new SampleNodeFeat(new SampleNodeFeatParam(graph.id, nxtSize))
-      val res = graph.psfGet(func).asInstanceOf[SampleNodeFeatResult].getNodeFeats
+      val res = FeatureCompat.decodeArray(graph.psfGet(func).asInstanceOf[SampleNodeFeatResult].getNodeFeats)
+      if (res.isEmpty) throw new IllegalStateException("Node feature sampling returned no data")
       Array.copy(res, 0, features, start, math.min(res.length, size - start))
       start += res.length
       nxtSize = (nxtSize + 1) / 2
