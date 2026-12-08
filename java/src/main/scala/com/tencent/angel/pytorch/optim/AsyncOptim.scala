@@ -115,9 +115,14 @@ abstract class AsyncOptim(eta: Double, decay: Double) extends Serializable {
                   useRowLevelLock: Boolean,
                   pullVersion: Int,
                   stalenessBound: Int,
-                  stalenessPolicyCode: Int): Future[VoidResult] =
+                  stalenessPolicyCode: Int): Future[VoidResult] = {
+    // One batch-wide version cannot be attributed to each (node, field) pair, so a staleness
+    // policy would never fire; refuse it instead of silently dropping the caller's setting.
+    require(stalenessPolicyCode == 0 || pullVersion <= 0,
+      "A batch-wide pullVersion cannot drive a staleness policy; pass per-pair pull versions")
     embeddingUpdatePsf(matrix, grads, index, indices, embeddingDim, offset,
       useRowLevelLock, null, stalenessBound, stalenessPolicyCode, v3 = false)
+  }
 
   def update(matrix: PSMatrix,
              grads: TwoDimFloatArray,

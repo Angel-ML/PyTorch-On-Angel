@@ -90,7 +90,9 @@ class RecommendPSModel(bias: PSVector,
   private def unsafePullBatch(batch: CooLongFloatMatrix, indices: Array[Int],
                               needEmbedding: Boolean, needMats: Boolean)
       : (Vector, Vector, Array[Vector], Vector) = {
-    val owner = UnsafePSBatch.begin()
+    // Join the batch that owns this model step instead of replacing it: begin() would close
+    // an in-progress batch on this thread and free buffers a later push still reads.
+    val owner = UnsafePSBatch.ensure()
     val columns = batch.getColIndices.map(_.toInt)
     val biasBuffer = owner.floats("bias", 1)
     val weightBuffer = owner.floats("weights", columns.length)

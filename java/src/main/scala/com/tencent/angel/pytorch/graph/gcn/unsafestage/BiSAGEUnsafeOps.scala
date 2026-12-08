@@ -112,7 +112,7 @@ class BiSAGEUnsafeOps(partition: BiSAGEPartition,
   }
 
   override def updateUnsafe(params: JMap[String, Object], model: BiSAGEPSModel,
-                            torch: TorchModel, optim: AsyncOptim, graphType: Int): Unit = {
+                            optim: AsyncOptim, graphType: Int): Unit = {
     require(userFieldNum <= 0 && itemFieldNum <= 0, "BiSAGE pipeline supports dense features only")
     val owner = params.get(JNIParams.UNSAFE_PARAMS).asInstanceOf[GNNUnsafeParams]
     require(owner != null, "BiSAGE pipeline has no backward result")

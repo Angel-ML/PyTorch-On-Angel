@@ -437,7 +437,9 @@ void gcn_add_parameters_v3(std::vector<torch::jit::IValue> *inputs,
 
   // add edge_batchIds/edge_fieldIds — mirrors gcn_add_parameters (angel_torch.cc:1216-1234)
   if (contains(param_name_to_address, "edge_feature_dims")) {
+    // gcn_add_parameters reads a missing edge_batchIds_size as 0; -1 here would mean "all rows".
     int edge_batchIds_size = get_single_int_value(param_name_to_address, "edge_batchIds_size");
+    if (edge_batchIds_size < 0) edge_batchIds_size = 0;
     const std::vector<std::string> edge_id_keys = {"edge_batchIds", "edge_fieldIds"};
     for (auto id_key: edge_id_keys) {
       if (contains(param_name_to_address, id_key)) {

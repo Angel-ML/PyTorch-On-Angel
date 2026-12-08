@@ -5,6 +5,8 @@
 #include <angel/map.h>
 #include <angel/pytorch/utils.h>
 #include <map>
+#include <stdexcept>
+#include <string>
 #include <angel/commons.h>
 
 namespace angel {
@@ -407,9 +409,17 @@ void set_grads(JNIEnv *env,
   size_t size = inputs.size();
   for (size_t i = 0; i < size; i++) {
     if (inputs[i].isTensor() && inputs[i].toTensor().grad().defined()) {
+      auto grad = inputs[i].toTensor().grad();
       auto array = (jarray) jni_map_get(env, params, ptrs[i].first);
-      env->SetFloatArrayRegion((jfloatArray) array, 0, env->GetArrayLength(array),
-        inputs[i].toTensor().grad().data<float>());
+      const jsize array_len = env->GetArrayLength(array);
+      const int64_t grad_len = grad.numel();
+      // Copy exactly the gradient: a longer Java buffer would read past the gradient storage
+      // (its shape is len / dim rounded down), a shorter one would be overrun.
+      if (grad_len != array_len) {
+        throw std::invalid_argument("gradient buffer " + ptrs[i].first + " has " +
+          std::to_string(array_len) + " elements but the model produced " + std::to_string(grad_len));
+      }
+      env->SetFloatArrayRegion((jfloatArray) array, 0, array_len, grad.data<float>());
     } else if (inputs[i].isTensorList()) {
       auto list = inputs[i].toTensorList();
       auto array = jni_map_get(env, params, ptrs[i].first);

@@ -34,6 +34,6 @@ trait UnsafePartitionOps extends Serializable {
   def trainUnsafe(params: JMap[String, Object], torch: TorchModel): Double
 
   /** Stage 4. Push dense-weight / embedding gradients back to PS and release buffers. */
-  def updateUnsafe(params: JMap[String, Object], model: BiSAGEPSModel, torch: TorchModel,
-                   optim: AsyncOptim, graphType: Int): Unit
+  def updateUnsafe(params: JMap[String, Object], model: BiSAGEPSModel,
+                  optim: AsyncOptim, graphType: Int): Unit
 }

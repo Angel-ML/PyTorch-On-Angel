@@ -125,8 +125,7 @@ class TrainAndUpdateUnsafe(ctx: UnsafePipelineContext)
 
       // Staleness is tracked on the PS side, not per-batch on the worker.
 
-      task.partition.updateUnsafe(
-        task.params, ctx.model, torch, ctx.optim, ctx.graphType)
+      task.partition.updateUnsafe(task.params, ctx.model, ctx.optim, ctx.graphType)
 
       if (ctx.miniBatchTrainSleepMs > 0) {
         Thread.sleep(ctx.miniBatchTrainSleepMs.toLong)

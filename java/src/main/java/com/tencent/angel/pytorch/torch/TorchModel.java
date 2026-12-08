@@ -294,7 +294,7 @@ public class TorchModel implements Serializable {
   }
 
   private float[] forwardParams(Map<String, Object> params, boolean serving) {
-    if (unsafeEnabled()) {
+    if (unsafeEnabled() && UnsafeV3Params.supportsCtrForward(params)) {
       markPath("recommendation forwardV3 (off-heap)");
       try (UnsafeV3Params v3 = UnsafeV3Params.acquire(params)) {
         return Torch.forwardV3(ptr, v3.address(), serving);

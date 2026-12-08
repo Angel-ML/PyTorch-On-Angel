@@ -215,7 +215,14 @@ public final class UnsafeNodeEmbedding {
     }
   }
 
-  /** Select by AsyncOptim type codes: SGD=0, momentum=1, Adagrad=2, Adam=3. */
+  /**
+   * Select by AsyncOptim type codes: SGD=0, momentum=1, Adagrad=2, Adam=3.
+   *
+   * <p>Type 2 keeps the behaviour this file inherited from AsyncOptim: Angel's
+   * UniversalEmbeddingNode has no Adagrad update, so Adagrad gradients are applied with the
+   * AdaDelta rule and its {eta, factor, epsilon} hyper-parameters. Row weights are unaffected;
+   * they use AsyncAdagradFunc.</p>
+   */
   public static void apply(UniversalEmbeddingNode node, float[] gradient, int type, int step, float[] hyper) {
     float[] values = node.getEmbeddings();
     if (values == null || values.length != gradient.length) throw new IllegalArgumentException("Node embedding dimension mismatch");

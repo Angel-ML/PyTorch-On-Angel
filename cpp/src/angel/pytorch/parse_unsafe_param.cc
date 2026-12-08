@@ -1,4 +1,5 @@
 #include <angel/pytorch/parse_unsafe_param.h>
+#include <cstring>
 #include <map>
 #include <angel/commons.h>
 #include <limits>
@@ -62,7 +63,13 @@ namespace angel {
             if (p_param_array[i] <= 0 || p_name_array[i] <= 0) {
                 throw std::invalid_argument("null unsafe parameter entry");
             }
-            std::string param_name = (char*) p_name_array[i];
+            // Names are NUL-terminated by the Java writer; bound the read so a corrupted block
+            // cannot walk into unmapped memory.
+            const char* raw_name = reinterpret_cast<const char*>(p_name_array[i]);
+            if (strnlen(raw_name, 256) == 256) {
+                throw std::invalid_argument("unterminated unsafe parameter name");
+            }
+            std::string param_name(raw_name);
             if (param_name.empty() || !param_name_to_address.emplace(param_name, p_param_array[i]).second) {
                 throw std::invalid_argument("empty or duplicate unsafe parameter: " + param_name);
             }

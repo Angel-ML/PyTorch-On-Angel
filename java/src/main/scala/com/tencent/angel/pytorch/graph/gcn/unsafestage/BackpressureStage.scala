@@ -171,6 +171,19 @@ abstract class BackpressureStage(val maxInFlight: Int, val workerNum: Int, val a
     } finally lifecycleLock.unlock()
   }
 
+  /**
+   * Unblocks every worker of this stage without draining its queue: producers parked on a full
+   * queue and consumers waiting for work are released immediately. stop() finishes the cleanup.
+   */
+  def quiesce(): Unit = {
+    lifecycleLock.lock()
+    try {
+      closed = true
+      running.set(false)
+      changed.signalAll()
+    } finally lifecycleLock.unlock()
+  }
+
   /** Stop draining and release the pool. Pending tasks in the queue are cleaned up. */
   def stop(): Unit = {
     val drained = new java.util.ArrayList[PipelineTask]()

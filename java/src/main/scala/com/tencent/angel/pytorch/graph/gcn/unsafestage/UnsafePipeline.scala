@@ -132,6 +132,11 @@ class UnsafePipeline(ctx: UnsafePipelineContext,
       if (failure == null) failure = new IllegalStateException("UnsafePipeline cleanup remains pending")
       failure.addSuppressed(t)
     }
+    // Release every stage first: an upstream worker blocked on a full downstream queue can
+    // only wake up once that downstream stage is closed.
+    allStages.foreach { stage =>
+      try stage.quiesce() catch { case t: Throwable => remember(t) }
+    }
     allStages.foreach { stage =>
       try stage.stop() catch { case t: Throwable => remember(t) }
     }

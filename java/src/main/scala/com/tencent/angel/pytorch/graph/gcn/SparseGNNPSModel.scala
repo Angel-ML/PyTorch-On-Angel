@@ -96,7 +96,8 @@ class SparseGNNPSModel(graph: PSMatrix,
 
   override
   def checkpointMatrices(checkpointId: Int): Unit = {
-    val matrixNames = new Array[String](4)
+    // graph, weights, labels, testLabels and the feature embedding matrix.
+    val matrixNames = new Array[String](5)
     matrixNames(0) = "graph"
     matrixNames(1) = "weights"
     matrixNames(2) = "labels"

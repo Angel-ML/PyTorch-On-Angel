@@ -108,6 +108,15 @@ public final class UnsafeV3Params implements AutoCloseable {
     return true;
   }
 
+  /**
+   * forwardV3 only reads the BIAS_WEIGHT* model layouts. A model fed by an embedding list
+   * (EMBEDDINGS_MATS*) is understood by the V2 heap forward alone, so that overload must not
+   * be rerouted when unsafe mode is on.
+   */
+  public static boolean supportsCtrForward(Map<String, Object> input) {
+    return !input.containsKey("embeddings_array");
+  }
+
   /** Whether falling back to the heap would discard a caller's off-heap writeback. */
   public static boolean hasOffHeapGraphGradients(Map<String, Object> input, boolean sparse,
                                                  boolean gatne) {
@@ -292,12 +301,23 @@ public final class UnsafeV3Params implements AutoCloseable {
 
   private static void recycle(GNNUnsafeParams params, UnsafePSBatch batch) {
     try {
-      if (REUSABLE.get() == null) {
-        params.resetForReuse();
-        REUSABLE.set(params);
-      } else {
-        // A nested handle was already recycled; keep only one cached table per thread.
-        params.free();
+      try {
+        if (REUSABLE.get() == null) {
+          params.resetForReuse();
+          REUSABLE.set(params);
+        } else {
+          // A nested handle was already recycled; keep only one cached table per thread.
+          params.free();
+        }
+      } catch (RuntimeException | Error failure) {
+        // A table that cannot be reset is neither cached nor reusable: release it instead of
+        // abandoning its native memory (close() will not run again).
+        try {
+          params.free();
+        } catch (RuntimeException | Error release) {
+          failure.addSuppressed(release);
+        }
+        throw failure;
       }
     } finally {
       // Borrowed PS buffers are never freed by the parameter table.

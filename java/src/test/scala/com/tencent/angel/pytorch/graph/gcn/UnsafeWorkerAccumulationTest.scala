@@ -173,6 +173,52 @@ class UnsafeWorkerAccumulationTest {
     }
   }
 
+  @Test def closingAStageReleasesAProducerBlockedOnItsFullQueue(): Unit = {
+    val model = new RecordingModel(false)
+    val context = new SamplerContext
+    val recycled = new AtomicInteger()
+    val release = new CountDownLatch(1)
+    val workerStarted = new CountDownLatch(1)
+    // One task is stuck in the worker and one fills the queue, so a third submit can only wait.
+    val ctx = UnsafePipelineContext.default(model, optim, 0, 1, 1, 1, 0, 0, 0, false)
+      .copy(updaterMaxInFlight = 1, addTaskTimeoutMs = 60000)
+    val stage = new UpdaterUnsafe(ctx) {
+      override protected def process(task: PipelineTask): Unit = {
+        workerStarted.countDown()
+        release.await(30, TimeUnit.SECONDS)
+        ()
+      }
+    }
+    stage.start()
+    try {
+      val blocked = submit(stage, context, recycled, 0)
+      assertTrue(workerStarted.await(5, TimeUnit.SECONDS))
+      val queued = submit(stage, context, recycled, 1)
+      val rejected = new java.util.concurrent.atomic.AtomicReference[Throwable]()
+      val producer = new Thread(() => {
+        try submit(stage, context, recycled, 2) catch { case failure: Throwable => rejected.set(failure) }
+      }, "blocked-producer")
+      producer.setDaemon(true)
+      producer.start()
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+      while (producer.getState != Thread.State.WAITING && producer.getState != Thread.State.TIMED_WAITING
+        && System.nanoTime() < deadline) Thread.sleep(10)
+      val began = System.nanoTime()
+      stage.quiesce()
+      producer.join(TimeUnit.SECONDS.toMillis(5))
+      assertFalse("Closing a stage must release a producer blocked on its queue", producer.isAlive)
+      assertTrue("Released promptly, not after the add timeout",
+        System.nanoTime() - began < TimeUnit.SECONDS.toNanos(5))
+      assertTrue("The producer learns the stage is closed", rejected.get().isInstanceOf[IllegalStateException])
+      assertEquals(3, context.submitBatchCounter.get())
+      // quiesce only unblocks threads; the queued task is failed later by stop().
+      assertFalse(blocked.failed || queued.failed)
+    } finally {
+      release.countDown()
+      stage.stop()
+    }
+  }
+
   @Test def multipleTerminalWorkersSubmitRawGradientsWithLegacySgdScaling(): Unit = withInterval {
     for (combined <- Seq(false, true); unsafe <- Seq(false, true)) {
       val model = new RecordingModel(false)

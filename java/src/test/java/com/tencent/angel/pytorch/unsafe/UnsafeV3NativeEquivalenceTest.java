@@ -411,6 +411,42 @@ public class UnsafeV3NativeEquivalenceTest {
     } finally { Torch.destroyPtr(model); }
   }
 
+  @Test public void ctrForwardWithAnEmbeddingListIsNotRoutedThroughV3() {
+    Map<String, Object> params = new HashMap<>();
+    params.put("batch_size", 1);
+    assertTrue("Plain BIAS_WEIGHT* layouts are served by forwardV3",
+        UnsafeV3Params.supportsCtrForward(params));
+    params.put("embeddings", new float[]{1f});
+    assertTrue(UnsafeV3Params.supportsCtrForward(params));
+    params.put("embeddings_array", new float[][]{{1f}});
+    params.put("embeddings_sizes", new int[]{1});
+    assertFalse("forwardV3 rejects EMBEDDINGS_MATS models: keep the heap forward",
+        UnsafeV3Params.supportsCtrForward(params));
+    params.remove("embeddings_array");
+    assertTrue(UnsafeV3Params.supportsCtrForward(params));
+  }
+
+  @Test public void heapGraphRejectsAWeightBufferThatDoesNotMatchTheModel() throws Exception {
+    loadNative();
+    Case c = fixture("gcn_minibatch_first_edge_index");
+    long model = Torch.initPtr(c.model.toString());
+    try {
+      // set_gcn_parameters copies exactly the model's parameter count from the Java array.
+      for (int delta : new int[] {-1, 1}) {
+        Map<String, Object> invalid = params(c);
+        float[] weights = (float[]) invalid.get("weights");
+        invalid.put("weights", java.util.Arrays.copyOf(weights, weights.length + delta));
+        try {
+          Torch.gcnBackward(model, invalid, false);
+          fail("A weight buffer of the wrong length must be rejected before it is read");
+        } catch (IllegalArgumentException expected) {
+          assertTrue(expected.getMessage(), expected.getMessage().contains("weights"));
+        }
+      }
+      assertEquals("Recovery after rejection", c.loss, Torch.gcnBackward(model, params(c), false), TOL);
+    } finally { Torch.destroyPtr(model); }
+  }
+
   @Test public void hgatEmbeddingsMatchLegacyWithoutRandomNegativeSampling() throws Exception {
     loadNative();
     for (String name : new String[]{"hgat", "hgat_sparse"}) {

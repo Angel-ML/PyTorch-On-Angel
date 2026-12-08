@@ -494,7 +494,9 @@ class ParTorchModel(optim: AsyncOptim, path: String) extends Serializable {
     else {
       for(index <- grads.indices) {
         val rows = (0 until params.embeddingsSizes(index)).toArray
-        optim.update(embedding, params.embeddingsSizes(index), rows, grads.map(f => f.asInstanceOf[Vector]))
+        // Each embedding matrix receives its own gradients for its own rows.
+        optim.update(embeddings.get(index), params.embeddingsSizes(index), rows,
+          grads(index).map(f => f.asInstanceOf[Vector]))
       }
     }
 

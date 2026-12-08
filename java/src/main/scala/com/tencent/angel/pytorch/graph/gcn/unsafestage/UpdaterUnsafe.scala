@@ -1,6 +1,5 @@
 package com.tencent.angel.pytorch.graph.gcn.unsafestage
 
-import com.tencent.angel.pytorch.torch.TorchModel
 import com.tencent.angel.spark.ml.util.LogUtils
 
 
@@ -47,15 +46,14 @@ class UpdaterUnsafe(ctx: UnsafePipelineContext)
     // the PS-side staleness computation, and HGNNPartition.trainEpochUnsafeAsync
     // for the epoch-end stats fetch.
 
-    val torch: TorchModel = TorchModel.get()
+    // The push reads gradients from the batch's own off-heap buffers, so no TorchScript
+    // model is borrowed here: doing so only held one of the per-executor model instances.
     try {
-      task.partition.updateUnsafe(
-        task.params, ctx.model, torch, ctx.optim, ctx.graphType)
+      task.partition.updateUnsafe(task.params, ctx.model, ctx.optim, ctx.graphType)
       if (ctx.miniBatchTrainSleepMs > 0) {
         Thread.sleep(ctx.miniBatchTrainSleepMs.toLong)
       }
     } finally {
-      TorchModel.put(torch)
       task.updateCostMs = System.currentTimeMillis() - startMs
     }
 

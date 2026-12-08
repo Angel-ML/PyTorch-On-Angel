@@ -1684,9 +1684,17 @@ void gcn_set_weights(JNIEnv *env,
   using namespace angel;
   jboolean is_copy;
   jarray weights = (jarray) jni_map_get(env, jparams, "weights");
+  // set_gcn_parameters copies exactly get_parameters_total_size() floats; reject any other
+  // length instead of reading past the Java array (the model-side assert is gone in release).
+  const jsize weights_len = env->GetArrayLength(weights);
+  const int64_t expected_len = model_ptr->get_parameters_total_size();
+  if (weights_len < 0 || static_cast<int64_t>(weights_len) != expected_len) {
+    throw std::invalid_argument("weights has " + std::to_string(weights_len) +
+      " elements but the model needs " + std::to_string(expected_len));
+  }
   void* weights_cptr = env->GetPrimitiveArrayCritical(weights, &is_copy);
   ptrs->push_back(std::make_pair("weights", weights_cptr));
-  model_ptr->set_gcn_parameters(weights_cptr, env->GetArrayLength(weights));
+  model_ptr->set_gcn_parameters(weights_cptr, weights_len);
 }
 
 void gcn_set_grads(JNIEnv *env,
@@ -1847,28 +1855,40 @@ JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_transformerBackwar
     std::vector<torch::jit::IValue> inputs;
     std::vector<std::pair<std::string, void*>> ptrs;
 
-    nlp_add_parameters(env, &inputs, &ptrs, jparams);
-    gcn_set_weights(env, ptr, &ptrs, jparams);
+    // A native error must surface as a Java exception: an exception escaping a JNI frame
+    // would terminate the executor, and the pinned arrays must be released either way.
+    try {
+        nlp_add_parameters(env, &inputs, &ptrs, jparams);
+        gcn_set_weights(env, ptr, &ptrs, jparams);
 
-    // get targets if defined
-    at::Tensor targets; // undefined targets
-    if (jni_map_contain(env, jparams, "targets")) {
-        int batch_size = jni_map_get_int(env, jparams, "batch_size");
-        int seq_len = jni_map_get_int(env, jparams, "seq_len");
-        jboolean is_copy;
-        jarray jtargets = (jarray) jni_map_get(env, jparams, "targets");
-        void* jtargets_cptr = env->GetPrimitiveArrayCritical(jtargets, &is_copy);
-        targets = torch::from_blob(jtargets_cptr, {batch_size, seq_len}, TORCH_OPTION_INT64);
-        ptrs.push_back(std::make_pair("targets", jtargets_cptr));
+        // get targets if defined
+        at::Tensor targets; // undefined targets
+        if (jni_map_contain(env, jparams, "targets")) {
+            int batch_size = jni_map_get_int(env, jparams, "batch_size");
+            int seq_len = jni_map_get_int(env, jparams, "seq_len");
+            jboolean is_copy;
+            jarray jtargets = (jarray) jni_map_get(env, jparams, "targets");
+            void* jtargets_cptr = env->GetPrimitiveArrayCritical(jtargets, &is_copy);
+            targets = torch::from_blob(jtargets_cptr, {batch_size, seq_len}, TORCH_OPTION_INT64);
+            ptrs.push_back(std::make_pair("targets", jtargets_cptr));
+        }
+
+        ptr->zero_grad();
+        auto loss = ptr->backward(inputs, targets);
+        gcn_set_grads(env, ptr, ptrs, jparams);
+        set_grads(env, inputs, ptrs, jparams);
+
+        release_array(env, ptrs, jparams);
+        return loss;
+    } catch (const std::exception& error) {
+        release_array(env, ptrs, jparams);
+        if (!env->ExceptionCheck()) heap_graph_exception(env, error);
+        return 0.0f;
+    } catch (...) {
+        release_array(env, ptrs, jparams);
+        if (!env->ExceptionCheck()) heap_graph_exception(env, std::runtime_error("unknown transformer native failure"));
+        return 0.0f;
     }
-
-    ptr->zero_grad();
-    auto loss = ptr->backward(inputs, targets);
-    gcn_set_grads(env, ptr, ptrs, jparams);
-    set_grads(env, inputs, ptrs, jparams);
-
-    release_array(env, ptrs, jparams);
-    return loss;
 }
 
 /*
@@ -1883,26 +1903,41 @@ JNIEXPORT jobject JNICALL Java_com_tencent_angel_pytorch_Torch_transformerPredic
     // build inputs
     std::vector<torch::jit::IValue> inputs;
     std::vector<std::pair<std::string, void*>> ptrs;
+    const char* method = nullptr;
 
-    nlp_add_parameters(env, &inputs, &ptrs, jparams);
-    gcn_set_weights(env, ptr, &ptrs, jparams);
+    try {
+        nlp_add_parameters(env, &inputs, &ptrs, jparams);
+        gcn_set_weights(env, ptr, &ptrs, jparams);
 
-    const char* method = env->GetStringUTFChars(jmethod, 0);
-    auto output = ptr->exec_method(method, inputs).toTensor();
-    env->ReleaseStringUTFChars(jmethod, method);
+        method = env->GetStringUTFChars(jmethod, 0);
+        if (method == nullptr) throw std::runtime_error("cannot read transformer method name");
+        auto output = ptr->exec_method(method, inputs).toTensor();
+        env->ReleaseStringUTFChars(jmethod, method);
+        method = nullptr;
 
-    jarray joutput;
-    if (output.dtype().id() == caffe2::TypeIdentifier::Get<float>()) {
-        joutput = env->NewFloatArray(output.numel());
-        env->SetFloatArrayRegion((jfloatArray)joutput, 0, output.numel(), output.data<float>());
-    } else if (output.dtype().id() == caffe2::TypeIdentifier::Get<int64_t>()) {
-        joutput = env->NewLongArray(output.numel());
-        env->SetLongArrayRegion((jlongArray)joutput, 0, output.numel(), output.data<int64_t>());
-    } else
-        throw std::logic_error("the dtype for predict should be float or int64");
+        jarray joutput;
+        if (output.dtype().id() == caffe2::TypeIdentifier::Get<float>()) {
+            joutput = env->NewFloatArray(output.numel());
+            env->SetFloatArrayRegion((jfloatArray)joutput, 0, output.numel(), output.data<float>());
+        } else if (output.dtype().id() == caffe2::TypeIdentifier::Get<int64_t>()) {
+            joutput = env->NewLongArray(output.numel());
+            env->SetLongArrayRegion((jlongArray)joutput, 0, output.numel(), output.data<int64_t>());
+        } else
+            throw std::logic_error("the dtype for predict should be float or int64");
 
-    release_array(env, ptrs, jparams);
-    return joutput;
+        release_array(env, ptrs, jparams);
+        return joutput;
+    } catch (const std::exception& error) {
+        if (method != nullptr) env->ReleaseStringUTFChars(jmethod, method);
+        release_array(env, ptrs, jparams);
+        if (!env->ExceptionCheck()) heap_graph_exception(env, error);
+        return nullptr;
+    } catch (...) {
+        if (method != nullptr) env->ReleaseStringUTFChars(jmethod, method);
+        release_array(env, ptrs, jparams);
+        if (!env->ExceptionCheck()) heap_graph_exception(env, std::runtime_error("unknown transformer native failure"));
+        return nullptr;
+    }
 }
 
 /*

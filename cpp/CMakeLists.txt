@@ -28,8 +28,14 @@ find_package(JNI REQUIRED)
 include_directories(${JAVA_INCLUDE_PATH})
 include_directories(${JAVA_INCLUDE_PATH}/linux)
 include_directories("include")
-include_directories(${TORCH_HOME}/include/torch/csrc/api/include)
-include_directories(${TORCH_HOME}/include)
+if(TORCH_HOME)
+    include_directories(${TORCH_HOME}/include/torch/csrc/api/include)
+    include_directories(${TORCH_HOME}/include)
+else()
+    # LibTorch was located through CMAKE_PREFIX_PATH: an unset TORCH_HOME would
+    # otherwise add "/include" to the search path.
+    include_directories(${TORCH_INCLUDE_DIRS})
+endif()
 
 # V2/V3 unsafe parameter pipeline imported from the internal implementation.
 set(PYTORCH_HEADER

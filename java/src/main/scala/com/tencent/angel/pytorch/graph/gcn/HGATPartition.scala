@@ -107,8 +107,14 @@ class HGATPartition(index: Int,
 
     val featT0 = if (StageTimer.enabled) System.nanoTime() else 0L
     val params = new JHashMap[String, Object]()
-    val unsafeOwner = if (!isTraining && com.tencent.angel.pytorch.optim.UnsafePSOps.enabled)
-      new com.tencent.angel.pytorch.unsafe.UnsafePSBatch else null
+    // Inside GraphUnsafeBatch.scoped the feature buffers must belong to the scoped batch:
+    // prepare() republishes that batch under the same key, so a separately created one here
+    // would be orphaned until GC.
+    val scopedOwner = if (!isTraining && com.tencent.angel.pytorch.optim.UnsafePSOps.enabled)
+      com.tencent.angel.pytorch.unsafe.UnsafePSBatch.current() else null
+    val unsafeOwner = if (!isTraining && com.tencent.angel.pytorch.optim.UnsafePSOps.enabled) {
+      if (scopedOwner != null) scopedOwner else new com.tencent.angel.pytorch.unsafe.UnsafePSBatch
+    } else null
     if (unsafeOwner != null) params.put(com.tencent.angel.pytorch.unsafe.UnsafePSBatch.KEY, unsafeOwner)
     try {
     val (pos_u, uBatchIds, uFieldIds) = if (graphType == 0)
@@ -183,7 +189,8 @@ class HGATPartition(index: Int,
     params
     } catch {
       case t: Throwable =>
-        if (unsafeOwner != null) unsafeOwner.close()
+        // A scoped owner is released by GraphUnsafeBatch.scoped; only a batch created here is ours.
+        if (unsafeOwner != null && (unsafeOwner ne scopedOwner)) unsafeOwner.close()
         throw t
     }
   }
