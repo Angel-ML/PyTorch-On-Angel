@@ -299,6 +299,32 @@ public class UnsafeV3NativeEquivalenceTest {
     } finally { Torch.destroyPtr(model); UnsafePSBatch.closeCurrent(); }
   }
 
+  /**
+   * A native failure inside {@code Torch.backward} must fail the task, not the executor. The entry
+   * point is a plain JNI function: before the function-try-block was added, a C++ exception (a
+   * TorchScript error, or the gradient-buffer length check in {@code set_grads}) crossed the JNI
+   * boundary, reached {@code std::terminate} and dumped core. Feeding a gradient buffer whose
+   * length disagrees with the model reproduces that path.
+   */
+  @Test public void heapBackwardReportsANativeFailureInsteadOfAborting() throws Exception {
+    loadNative();
+    Case c = fixture("lr");
+    long model = Torch.initPtr(c.model.toString());
+    try {
+      Map<String, Object> heap = params(c);
+      float[] weights = (float[]) heap.get("weights");
+      heap.put("weights", java.util.Arrays.copyOf(weights, weights.length + 1));
+      try {
+        Torch.backward(model, heap);
+        fail("a gradient buffer that does not match the model must be rejected");
+      } catch (IllegalArgumentException expected) {
+        assertNotNull("the failure must carry a diagnostic message", expected.getMessage());
+        assertTrue("the message must not be empty: " + expected.getMessage(),
+            expected.getMessage().length() > 0);
+      }
+    } finally { Torch.destroyPtr(model); UnsafePSBatch.closeCurrent(); }
+  }
+
   @Test public void graphExecMethodV3MatchesTheHeapPath() throws Exception {
     loadNative();
     Case c = fixture("gcn");

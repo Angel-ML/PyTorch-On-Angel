@@ -828,7 +828,7 @@ JNIEXPORT jfloatArray JNICALL Java_com_tencent_angel_pytorch_Torch_importance
  * Signature: (JLjava/util/Map;)F
  */
 JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_backward
-  (JNIEnv *env, jclass jcls, jlong jptr, jobject jparams) {
+  (JNIEnv *env, jclass jcls, jlong jptr, jobject jparams) try {
   using namespace angel;
   DEFINE_MODEL_PTR(angel::TorchModel, jptr);
   // build inputs
@@ -858,10 +858,16 @@ JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_backward
 //  DEFINE_JARRAY_TENSOR_DIM_FLOAT(targets);
 
   auto loss = ptr->recommend_backward(inputs);
-  set_grads(env, inputs, ptrs, jparams);
+  if (!set_grads(env, inputs, ptrs, jparams)) return 0.0f;
   release_array(env, ptrs, jparams);
 //  RELEASE_PRIMITIVE_ARRAY(targets);
   return loss;
+} catch (const std::exception &error) {
+  angel::throw_java_argument(env, error.what());
+  return 0.0f;
+} catch (...) {
+  angel::throw_java_argument(env, "unknown native failure in this JNI entry");
+  return 0.0f;
 }
 
 /*
@@ -943,7 +949,7 @@ JNIEXPORT jfloatArray JNICALL Java_com_tencent_angel_pytorch_Torch_directForward
  * Signature: (JLjava/util/Map;)F
  */
 JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_directBackward
-  (JNIEnv *env, jclass jcls, jlong jptr, jobject jparams) {
+  (JNIEnv *env, jclass jcls, jlong jptr, jobject jparams) try {
   using namespace angel;
   DEFINE_MODEL_PTR(angel::TorchModel, jptr);
   // build inputs
@@ -997,7 +1003,7 @@ JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_directBackward
     DEFINE_JARRAY_TENSOR_DIM_INT64(targets);
 
     auto loss = ptr->backward(inputs, targets_tensor);
-    set_grads(env, inputs, ptrs, jparams);
+    if (!set_grads(env, inputs, ptrs, jparams)) return 0.0f;
     release_array(env, ptrs, jparams);
     RELEASE_PRIMITIVE_ARRAY(targets);
     return loss;
@@ -1009,10 +1015,16 @@ JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_directBackward
   DEFINE_JARRAY_TENSOR_DIM_FLOAT(targets);
 
   auto loss = ptr->backward(inputs, targets_tensor);
-  set_grads(env, inputs, ptrs, jparams);
+  if (!set_grads(env, inputs, ptrs, jparams)) return 0.0f;
   release_array(env, ptrs, jparams);
   RELEASE_PRIMITIVE_ARRAY(targets);
   return loss;
+} catch (const std::exception &error) {
+  angel::throw_java_argument(env, error.what());
+  return 0.0f;
+} catch (...) {
+  angel::throw_java_argument(env, "unknown native failure in this JNI entry");
+  return 0.0f;
 }
 
 
@@ -1132,7 +1144,7 @@ JNIEXPORT jfloatArray JNICALL Java_com_tencent_angel_pytorch_Torch_dssmForward
  * Signature: (JLjava/util/Map;)F
  */
 JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_dssmBackward
-  (JNIEnv *env, jclass jcls, jlong jptr, jobject jparams) {
+  (JNIEnv *env, jclass jcls, jlong jptr, jobject jparams) try {
   using namespace angel;
   DEFINE_MODEL_PTR(angel::TorchModel, jptr);
   // build inputs
@@ -1154,10 +1166,16 @@ JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_dssmBackward
   DEFINE_JARRAY_TENSOR_DIM_FLOAT(targets);
 
   auto loss = ptr->backward(inputs, targets_tensor);
-  set_grads(env, inputs, ptrs, jparams);
+  if (!set_grads(env, inputs, ptrs, jparams)) return 0.0f;
   release_array(env, ptrs, jparams);
   RELEASE_PRIMITIVE_ARRAY(targets);
   return loss;
+} catch (const std::exception &error) {
+  angel::throw_java_argument(env, error.what());
+  return 0.0f;
+} catch (...) {
+  angel::throw_java_argument(env, "unknown native failure in this JNI entry");
+  return 0.0f;
 }
 
 /*
@@ -1166,7 +1184,7 @@ JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_dssmBackward
  * Signature: (JLjava/util/Map;)F
  */
 JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_word2vecBackward
-        (JNIEnv *env, jclass jcls, jlong jptr, jobject jparams) {
+        (JNIEnv *env, jclass jcls, jlong jptr, jobject jparams) try {
   using namespace angel;
   DEFINE_MODEL_PTR(angel::TorchModel, jptr);
   // build inputs
@@ -1180,9 +1198,15 @@ JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_word2vecBackward
   add_word2vec_inputs(env, &inputs, &ptrs, jparams);
   at::Tensor undefined;
   auto loss = ptr->backward(inputs, undefined);
-  set_grads(env, inputs, ptrs, jparams);
+  if (!set_grads(env, inputs, ptrs, jparams)) return 0.0f;
   release_array(env, ptrs, jparams);
   return loss;
+} catch (const std::exception &error) {
+  angel::throw_java_argument(env, error.what());
+  return 0.0f;
+} catch (...) {
+  angel::throw_java_argument(env, "unknown native failure in this JNI entry");
+  return 0.0f;
 }
 
 /*
@@ -1738,7 +1762,7 @@ JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_gcnBackward
     ptr->zero_grad();
     auto loss = ptr->backward(inputs, targets);
     gcn_set_grads(env, ptr, arrays.ptrs, jparams);
-    if (sparse) set_grads(env, inputs, input_ptrs, jparams);
+    if (sparse && !set_grads(env, inputs, input_ptrs, jparams)) return 0.0f;
     return loss;
   } catch (const std::exception& error) {
     heap_graph_exception(env, error);
@@ -1771,7 +1795,7 @@ JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_gcnBackwardV2
     ptr->zero_grad();
     auto loss = ptr->backward(inputs, targets);
     gcn_set_grads(env, ptr, arrays.ptrs, jparams);
-    set_grads(env, inputs, input_ptrs, jparams);
+    if (!set_grads(env, inputs, input_ptrs, jparams)) return 0.0f;
     return loss;
   } catch (const std::exception& error) {
     heap_graph_exception(env, error);
@@ -1830,7 +1854,7 @@ JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_gatneBackward
         ptr->zero_grad();
         auto loss = ptr->backward(inputs, dsts);
         gcn_set_grads(env, ptr, arrays.ptrs, jparams);
-        set_grads(env, inputs, arrays.ptrs, jparams);
+        if (!set_grads(env, inputs, arrays.ptrs, jparams)) return 0.0f;
         return loss;
     } catch (const std::exception& error) {
         heap_graph_exception(env, error);
@@ -1876,7 +1900,7 @@ JNIEXPORT jfloat JNICALL Java_com_tencent_angel_pytorch_Torch_transformerBackwar
         ptr->zero_grad();
         auto loss = ptr->backward(inputs, targets);
         gcn_set_grads(env, ptr, ptrs, jparams);
-        set_grads(env, inputs, ptrs, jparams);
+        if (!set_grads(env, inputs, ptrs, jparams)) return 0.0f;
 
         release_array(env, ptrs, jparams);
         return loss;

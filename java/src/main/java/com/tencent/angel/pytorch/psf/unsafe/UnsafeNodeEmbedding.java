@@ -222,6 +222,12 @@ public final class UnsafeNodeEmbedding {
    * UniversalEmbeddingNode has no Adagrad update, so Adagrad gradients are applied with the
    * AdaDelta rule and its {eta, factor, epsilon} hyper-parameters. Row weights are unaffected;
    * they use AsyncAdagradFunc.</p>
+   *
+   * <p>The deviation is narrower than it sounds: both rules compute
+   * {@code slot = factor*slot + (1-factor)*grad^2} and then
+   * {@code w -= eta*grad/sqrt(slot)}, so the only difference is the {@code epsilon} AdaDelta adds
+   * under the square root. {@code UnsafeNodeOptimizerContractTest} pins that equivalence and the
+   * epsilon, so switching type 2 to a different rule cannot pass unnoticed.</p>
    */
   public static void apply(UniversalEmbeddingNode node, float[] gradient, int type, int step, float[] hyper) {
     float[] values = node.getEmbeddings();

@@ -9,6 +9,77 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap
 
 /** Preserves legacy vector inputs using Angel's public int-key Feature transport. */
 object FeatureCompat {
+
+  /**
+   * Validate the `(node, field)` position layout shared by `UnsafeFeatureBuilder` (which packs it)
+   * and `SparseBiSAGEPSModel.getEmbeddingV3ToHeap` (which reads it back).
+   *
+   * Both sides used to derive the field count from different expressions — the writer computed
+   * `p % fieldNum`, the reader inferred `positions / index.size()` — so any layout whose product
+   * matched but whose interleaving differed would be accepted and silently mis-address fields.
+   * The count is now explicit and this is the single place that checks it.
+   */
+  def checkWithFieldLayout(indexSize: Int, positions: Int, fieldNum: Int): Unit = {
+    require(indexSize >= 0, s"Invalid WithField index size $indexSize")
+    require(fieldNum > 0, s"Invalid WithField field count $fieldNum")
+    if (indexSize == 0) {
+      require(positions == 0, s"Empty WithField index must have no positions, got $positions")
+    } else {
+      val expected = Math.multiplyExact(indexSize, fieldNum)
+      require(positions == expected,
+        s"WithField positions $positions != indexSize $indexSize * fieldNum $fieldNum = $expected")
+    }
+  }
+
+
+  /**
+   * Merge the sparse gradient rows of several inputs into one distinct-id row block.
+   *
+   * <p>The PS-side `UnsafeRowsUpdate` applies one optimizer step per column id and does not sum
+   * duplicates: the CTR path therefore aggregates duplicate columns before pushing
+   * (`RecommendPSModel.aggregateColumns`). A merged GNN batch has the same requirement. Two inputs
+   * may mention the same feature id, and concatenating their id arrays would make the PS apply the
+   * two contributions as two separate steps on the same row, which is not the same as one step on
+   * the summed gradient.</p>
+   *
+   * <p>Writes {@code sum(coefficient * row)} into {@code out}, zero-filled first, and returns the
+   * distinct ids in first-seen order. Zero coefficients are skipped, matching the single-input
+   * path where a zero coefficient contributes nothing.</p>
+   */
+  def mergeSparseGradients(
+      parts: Seq[(Array[Int], Array[Float], com.tencent.angel.pytorch.unsafe.OneDimFloatArray)],
+      dim: Int,
+      out: com.tencent.angel.pytorch.unsafe.OneDimFloatArray): Array[Int] = {
+    require(dim > 0, s"Invalid sparse gradient dimension $dim")
+    val slotOf = new it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap()
+    slotOf.defaultReturnValue(-1)
+    val ids = new scala.collection.mutable.ArrayBuffer[Int]()
+    parts.foreach { case (partIds, coefficients, _) =>
+      var i = 0
+      while (i < partIds.length) {
+        if (coefficients(i) != 0f && slotOf.get(partIds(i)) < 0) {
+          slotOf.put(partIds(i), ids.length)
+          ids += partIds(i)
+        }
+        i += 1
+      }
+    }
+    val unique = ids.toArray
+    out.resize(Math.multiplyExact(unique.length, dim))
+    out.fill(0f)
+    parts.foreach { case (partIds, coefficients, buffer) =>
+      var i = 0
+      while (i < partIds.length) {
+        val coefficient = coefficients(i)
+        if (coefficient != 0f) {
+          out.addScaledRowFrom(buffer, i * dim, slotOf.get(partIds(i)) * dim, dim, coefficient)
+        }
+        i += 1
+      }
+    }
+    unique
+  }
+
   def encode(vector: IntFloatVector): ByteArrayElement = {
     val feature = if (vector.isDense) {
       new IntKeyFeature(vector.getStorage.getValues.clone(), null, null, null)

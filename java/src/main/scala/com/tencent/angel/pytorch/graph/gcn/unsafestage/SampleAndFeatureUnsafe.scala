@@ -70,10 +70,7 @@ class SampleAndFeatureUnsafe(ctx: UnsafePipelineContext, next: BackpressureStage
     task.params.put(JNIParams.WEIGHTS_PULL_VERSION, java.lang.Integer.valueOf(weightsPullVersion))
 
 
-    // [WEIGHTS-DEBUG] see WeightsSizeChecker comment in TrainAndUpdateUnsafe.
-    // Disabled to avoid extra TorchModel.get/put per batch — see
-    // `HGNNPartition.prepareTrainParamsUnsafe` for the failure mode.
-    // WeightsSizeChecker.check("SampleAndFeatureUnsafe", weights.length, weights.length)
+    // No weight-size pre-check here on purpose — see TrainAndUpdateUnsafe.
 
     val intValue = task.gnnUnsafeParams.getOrCreateIntValue(SAMPLE_NUM, task.batchIdx.length)
     task.params.put(SAMPLE_NUM, new Integer(task.batchIdx.length))

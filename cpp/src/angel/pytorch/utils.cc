@@ -401,29 +401,55 @@ void release_array(JNIEnv *env,
   }
 }
 
-void set_grads(JNIEnv *env,
+// Raising a Java exception is the only way out of a JNI entry that is not wrapped in a
+// function-try-block: throwing a C++ exception through the boundary calls std::terminate and kills
+// the executor, turning a recoverable "your gradient buffer does not match the model" into a crash.
+void throw_java_argument(JNIEnv *env, const std::string &message) {
+  if (env->ExceptionCheck()) return;
+  jclass type = env->FindClass("java/lang/IllegalArgumentException");
+  if (type == nullptr) {
+    env->ExceptionClear();
+    type = env->FindClass("java/lang/RuntimeException");
+  }
+  if (type != nullptr) env->ThrowNew(type, message.c_str());
+}
+
+bool set_grads(JNIEnv *env,
   std::vector<torch::jit::IValue> &inputs,
   std::vector<std::pair<std::string, void*>> &ptrs,
   jobject params) {
-  // assert(inputs.size() == ptrs.size());
   size_t size = inputs.size();
+  if (ptrs.size() < size) {
+    throw_java_argument(env, "unsafe gradient inputs and pointers are misaligned");
+    return false;
+  }
+  jclass floatArrayType = env->FindClass("[F");
   for (size_t i = 0; i < size; i++) {
     if (inputs[i].isTensor() && inputs[i].toTensor().grad().defined()) {
       auto grad = inputs[i].toTensor().grad();
-      auto array = (jarray) jni_map_get(env, params, ptrs[i].first);
-      const jsize array_len = env->GetArrayLength(array);
+      jobject raw = jni_map_get(env, params, ptrs[i].first);
+      if (raw == nullptr) {
+        throw_java_argument(env, "missing gradient buffer " + ptrs[i].first);
+        return false;
+      }
+      const jsize array_len = env->GetArrayLength((jarray) raw);
       const int64_t grad_len = grad.numel();
       // Copy exactly the gradient: a longer Java buffer would read past the gradient storage
       // (its shape is len / dim rounded down), a shorter one would be overrun.
       if (grad_len != array_len) {
-        throw std::invalid_argument("gradient buffer " + ptrs[i].first + " has " +
+        throw_java_argument(env, "gradient buffer " + ptrs[i].first + " has " +
           std::to_string(array_len) + " elements but the model produced " + std::to_string(grad_len));
+        return false;
       }
-      env->SetFloatArrayRegion((jfloatArray) array, 0, array_len, grad.data<float>());
+      env->SetFloatArrayRegion((jfloatArray) raw, 0, array_len, grad.data<float>());
     } else if (inputs[i].isTensorList()) {
       auto list = inputs[i].toTensorList();
-      auto array = jni_map_get(env, params, ptrs[i].first);
-      if(env->IsInstanceOf(array, env->FindClass("[F"))) {
+      jobject array = jni_map_get(env, params, ptrs[i].first);
+      if (array == nullptr) {
+        throw_java_argument(env, "missing gradient buffer " + ptrs[i].first);
+        return false;
+      }
+      if(env->IsInstanceOf(array, floatArrayType)) {
         int start = 0;
         for (size_t pos = 0; pos < list.size(); pos++) {
           if (list.get(pos).grad().defined()) {
@@ -433,18 +459,21 @@ void set_grads(JNIEnv *env,
           }
         }
       } else {
-        for (size_t pos = 0; pos < list.size(); pos++) {
+        jsize slots = env->GetArrayLength((jarray) array);
+        for (size_t pos = 0; pos < list.size() && (jsize) pos < slots; pos++) {
           if (list.get(pos).grad().defined()) {
             auto embedding_array = (jfloatArray)env->GetObjectArrayElement((jobjectArray)array, (jsize)pos);
+            if (embedding_array == nullptr) continue;
             int len = static_cast<int>(list.get(pos).view({-1}).size(0));
             env->SetFloatArrayRegion(embedding_array, 0, len, list.get(pos).grad().data<float>());
-            env->SetObjectArrayElement((jobjectArray)array, (jsize)pos, embedding_array);
+            env->DeleteLocalRef(embedding_array);
           }
         }
         // break;
       }
     }
   }
+  return true;
 }
 
 } // namespace angel

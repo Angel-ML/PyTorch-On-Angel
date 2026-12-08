@@ -206,8 +206,19 @@ class UnsafePipeline(ctx: UnsafePipelineContext,
             t.addSuppressed(cleanupFailure)
         }
         task.recordFailureOnce("UnsafePipeline", t)
-        if (failFast) throwIfFailed()
-        else throw t
+        if (failFast) {
+          // throwIfFailed() reports the first failure of the whole pipeline; this batch's own
+          // reason must survive as a suppressed exception, otherwise a head-queue timeout is
+          // reported as whatever failed earlier and the real cause is lost.
+          try {
+            throwIfFailed()
+            throw t
+          } catch {
+            case aggregated: PipelineExecutionException =>
+              if ((aggregated ne t) && (aggregated.getCause ne t)) aggregated.addSuppressed(t)
+              throw aggregated
+          }
+        } else throw t
     }
   }
 

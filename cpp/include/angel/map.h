@@ -10,7 +10,7 @@
 
 namespace angel {
 
-int jni_integer_int(jobject integer);
+// jni_integer_int reads a java.lang.Integer; it is internal to map.cc (see jni_map_get_int).
 float jni_float_float(JNIEnv *env, jobject float_obj);
 int jni_map_size(JNIEnv *env, jobject map);
 jobject jni_map_get(JNIEnv *env, jobject map, jobject key);

@@ -128,7 +128,15 @@ void release_array(JNIEnv *env,
                    const std::vector<std::pair<std::string, void*>> &ptrs,
                    jobject params);
 
-void set_grads(JNIEnv *env,
+// Raise a Java IllegalArgumentException (or RuntimeException if that class is unavailable) without
+// throwing a C++ exception through the JNI boundary. Used by every JNI entry that is not wrapped in
+// a function-try-block.
+void throw_java_argument(JNIEnv *env, const std::string &message);
+
+// Returns false after raising a Java exception when a gradient buffer does not match the tensor.
+// Callers must return immediately: the JNI entry points that use it are not wrapped in
+// function-try-blocks, so a C++ exception here would abort the executor instead of failing the task.
+bool set_grads(JNIEnv *env,
                std::vector<torch::jit::IValue> &inputs,
                std::vector<std::pair<std::string, void*>> &ptrs,
                jobject params);

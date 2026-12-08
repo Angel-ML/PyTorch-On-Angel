@@ -294,9 +294,11 @@ class FeatureCompatTest {
       negative.put(0, 3f); negative.put(1, 4f)
       GraphUnsafeBatch.updateFeatures(null)
       assertEquals(1, calls)
-      assertArrayEquals(Array(2, 2), model.pushedIds)
-      assertEquals(4f, model.pushed.get(0) + model.pushed.get(2), 0f)
-      assertEquals(6f, model.pushed.get(1) + model.pushed.get(3), 0f)
+      // The PS applies one optimizer step per column id, so the two branches that mention id 2
+      // must be summed into a single row instead of being pushed as two rows.
+      assertArrayEquals(Array(2), model.pushedIds)
+      assertEquals(4f, model.pushed.get(0), 0f)
+      assertEquals(6f, model.pushed.get(1), 0f)
     }
   }
 

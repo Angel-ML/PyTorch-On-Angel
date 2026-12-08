@@ -173,7 +173,7 @@ object UnsafeFeatureBuilder {
       val sparse = withField.get
       val dim = sparse.embeddingSize(graphType)
       val positions = Math.multiplyExact(index.size(), fieldNum)
-      val (merged, fIds) = sparse.getEmbeddingV3ToHeap(index, graphType, positions, dim)
+      val (merged, fIds) = sparse.getEmbeddingV3ToHeap(index, graphType, positions, dim, fieldNum)
       if (UnsafeV3Batch.debugEnabled) {  // routed to file below
         var nz = 0; var mx = 0f
         var i = 0

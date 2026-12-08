@@ -243,17 +243,46 @@ public class UnsafeHardeningTest {
     // The process-wide name cache of GNNUnsafeParams is immortal by design; everything else must go.
     String cachedName = "gc_" + Long.toHexString(System.nanoTime());
     long immortal = utf8(cachedName) + utf8("second");
-    long before = UnsafeMemAccountant.totalInUseBytes();
+    // The accountant is process-wide: other tests may still own native blocks that are only freed
+    // once their cleaners run, and they can be reclaimed while this test waits. Measuring before
+    // that garbage is gone makes the baseline too high, so sweep until two readings agree.
+    long before = settle();
     long forgotten = UnsafeUtils.forgottenBlockCount();
     createAndForget(1 << 20, cachedName);
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
-    while (UnsafeMemAccountant.totalInUseBytes() != before + immortal && System.nanoTime() < deadline) {
+    long current = settle();
+    while (current > before + immortal && System.nanoTime() < deadline) {
+      Thread.sleep(50);
+      current = settle();
+    }
+    // An upper bound, not equality: a straggler from an earlier test can free a few bytes and push
+    // the total below the expected value. A real leak here is megabytes (the float payload), so it
+    // cannot hide behind that noise.
+    assertTrue("native memory of a dropped struct was not reclaimed: expected at most "
+            + (before + immortal) + " bytes in use but found " + current,
+        current <= before + immortal);
+    assertTrue(UnsafeUtils.forgottenBlockCount() > forgotten);
+  }
+
+  /**
+   * Runs the collector until the process-wide in-use counter stops moving, and returns it.
+   *
+   * <p>Polling a value that other tests are still contributing garbage to turns a leak assertion
+   * into a race: the number can travel in either direction while the cleaners drain. Waiting for
+   * two consecutive identical readings makes the baseline (and the verdict) depend only on this
+   * test's own blocks.</p>
+   */
+  private static long settle() throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+    long previous = Long.MIN_VALUE;
+    while (System.nanoTime() < deadline) {
       System.gc();
       Thread.sleep(50);
+      long current = UnsafeMemAccountant.totalInUseBytes();
+      if (current == previous) return current;
+      previous = current;
     }
-    assertEquals("native memory of a dropped struct was not reclaimed", before + immortal,
-        UnsafeMemAccountant.totalInUseBytes());
-    assertTrue(UnsafeUtils.forgottenBlockCount() > forgotten);
+    return previous;
   }
 
   private static void createAndForget(int floats, String cachedName) {

@@ -451,11 +451,6 @@ public class GNNUnsafeParams extends UnsafeStruct {
     return candidate >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) candidate;
   }
 
-  private static long nativeStringBytes(String s) {
-    if (s == null || s.isEmpty()) return 1L;
-    return (long) s.getBytes(StandardCharsets.UTF_8).length + 1L;
-  }
-
   @Override
   public long getStructAddress() {
     checkOpen();
@@ -491,36 +486,5 @@ public class GNNUnsafeParams extends UnsafeStruct {
       total += Math.max(0L, child.totalAllocatedBytes());
     }
     return Math.max(0L, total);
-  }
-
-  public static void main(String[] args) {
-    TwoDimIntArray edgeIndex = new TwoDimIntArray(2);
-    edgeIndex.initAndGetOneDimArrayAddress(0, 100000000);
-    edgeIndex.initAndGetOneDimArrayAddress(1, 100000000);
-    for (int i = 0; i < 100000000; i++) {
-      edgeIndex.put(0, i, i);
-      edgeIndex.put(1, i, i * 2);
-    }
-
-    TwoDimFloatArray feats = new TwoDimFloatArray(2);
-    edgeIndex.initAndGetOneDimArrayAddress(0, 10);
-    edgeIndex.initAndGetOneDimArrayAddress(1, 10);
-    for (int i = 0; i < 10; i++) {
-      edgeIndex.put(0, i, i);
-      edgeIndex.put(1, i, i * 2);
-    }
-
-    OneDimIntArray featureDim = new OneDimIntArray(2);
-    featureDim.put(0, 16);
-    featureDim.put(1, 16);
-
-    GNNUnsafeParams params = new GNNUnsafeParams();
-    params.put("edge_indexs", edgeIndex);
-    params.put("feats", feats);
-    params.put("feature_dims", featureDim);
-
-    params.build();
-    System.out.println("Struct address is " + params.getStructAddress());
-    params.free();
   }
 }

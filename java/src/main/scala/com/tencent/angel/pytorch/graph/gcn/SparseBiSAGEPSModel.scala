@@ -169,15 +169,15 @@ class SparseBiSAGEPSModel(userGraph: PSMatrix,
                            graphType: Int,
                            positions: Int,
                            dim: Int,
+                           fieldNum: Int,
                            defaultValue: Float = 0f)
       : (Array[Float], Array[Int]) = {
-    require(positions >= 0 && dim > 0, s"bad positions=$positions dim=$dim")
-    if (index.isEmpty) {
-      require(positions == 0, "Empty WithField index has nonempty positions")
-      return (Array.emptyFloatArray, Array.emptyIntArray)
-    }
-    require(positions > 0 && positions % index.size() == 0, "Invalid WithField position layout")
-    val fieldNum = positions / index.size()
+    require(dim > 0, s"bad dim=$dim")
+    // The field count is passed in instead of being inferred from positions / index.size():
+    // inferring it silently accepts any layout with the right product and then rebuilds the field
+    // ids from a different convention than UnsafeFeatureBuilder uses.
+    FeatureCompat.checkWithFieldLayout(index.size(), positions, fieldNum)
+    if (index.isEmpty) return (Array.emptyFloatArray, Array.emptyIntArray)
     // nodeId -> fieldId -> positions (see the note in
     // UnsafeFeatureBuilder.makeFeaturesWithFieldV3).
     val indices = new Long2ObjectOpenHashMap[Int2ObjectOpenHashMap[Array[Int]]](index.size())

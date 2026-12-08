@@ -67,28 +67,41 @@ class SamplerContext {
     }
   }
 
+  /**
+   * Count one batch whose forward+backward pass returned normally.
+   *
+   * A loss of exactly 0.0 is a legitimate outcome (perfect fit, all-zero labels, a batch that is
+   * fully masked) and must still advance the step counter — the per-step learning-rate schedule
+   * and the evaluation cadence read it.
+   */
+  def recordTrainSuccess(loss: Double, sampleNum: Long): Unit = {
+    lossSum.addAndGet(loss * sampleNum)
+    samplerSum.addAndGet(sampleNum)
+    stepCounter.incrementAndGet()
+    trainSuccessBatchCounter.incrementAndGet()
+  }
+
   def recordBatchMetrics(sampleMs: Long, featureMs: Long, trainMs: Long,
-                         updateMs: Long, unsafeAllocBytes: Long): Unit = {
+                        updateMs: Long, unsafeAllocBytes: Long): Unit = {
     batchMetricCount.incrementAndGet()
     sampleCostTotalMs.addAndGet(sampleMs)
     featureCostTotalMs.addAndGet(featureMs)
     trainCostTotalMs.addAndGet(trainMs)
     updateCostTotalMs.addAndGet(updateMs)
     unsafeAllocTotalBytes.addAndGet(unsafeAllocBytes)
-    updateMaxMin(sampleMs, (v: Long) => sampleCostMaxMs = v, (v: Long) => sampleCostMinMs = v,
-      sampleCostMaxMs, sampleCostMinMs, "sample")
-    updateMaxMin(featureMs, (v: Long) => featureCostMaxMs = v, (v: Long) => featureCostMinMs = v,
-      featureCostMaxMs, featureCostMinMs, "feature")
-    updateMaxMin(trainMs, (v: Long) => trainCostMaxMs = v, (v: Long) => trainCostMinMs = v,
-      trainCostMaxMs, trainCostMinMs, "train")
-    updateMaxMin(updateMs, (v: Long) => updateCostMaxMs = v, (v: Long) => updateCostMinMs = v,
-      updateCostMaxMs, updateCostMinMs, "update")
-  }
-
-  private def updateMaxMin(v: Long, setMax: Long => Unit, setMin: Long => Unit,
-                           curMax: Long, curMin: Long, tag: String): Unit = {
-    if (v > curMax) setMax(v)
-    if (v < curMin) setMin(v)
+    // Read-compare-write on the extremes must be atomic: four stage workers land here
+    // concurrently, and a torn update would publish a max smaller than a value actually
+    // observed (or a min larger), which is the number used to pick the bottleneck stage.
+    this.synchronized {
+      if (sampleMs > sampleCostMaxMs) sampleCostMaxMs = sampleMs
+      if (sampleMs < sampleCostMinMs) sampleCostMinMs = sampleMs
+      if (featureMs > featureCostMaxMs) featureCostMaxMs = featureMs
+      if (featureMs < featureCostMinMs) featureCostMinMs = featureMs
+      if (trainMs > trainCostMaxMs) trainCostMaxMs = trainMs
+      if (trainMs < trainCostMinMs) trainCostMinMs = trainMs
+      if (updateMs > updateCostMaxMs) updateCostMaxMs = updateMs
+      if (updateMs < updateCostMinMs) updateCostMinMs = updateMs
+    }
   }
 
   def getInFlightBatchNum: Int =

@@ -67,6 +67,29 @@ public class OneDimFloatArray extends OneDimArray {
     }
   }
 
+  /**
+   * Accumulate {@code source[srcOffset .. +length)} * {@code factor} into
+   * {@code this[dstOffset .. +length)}. Unlike {@link #copyScaledRowFrom} this never discards a
+   * contribution another source row already made to the same destination, which is what a merged
+   * sparse gradient needs when two inputs share an id.
+   */
+  public void addScaledRowFrom(OneDimFloatArray source, int srcOffset,
+                               int dstOffset, int length, float factor) {
+    try (Lease ignored = source.lease()) {
+      source.checkRange(srcOffset, length);
+      long sourceAddress = source.getArrayAddress() + (long) srcOffset * FLOAT_BYTES_NUM;
+      synchronized (this) {
+        checkRange(dstOffset, length);
+        long destination = oneDimArrayAddress + (long) dstOffset * FLOAT_BYTES_NUM;
+        for (int i = 0; i < length; i++) {
+          long offset = (long) i * FLOAT_BYTES_NUM;
+          unsafe.putFloat(destination + offset,
+            unsafe.getFloat(destination + offset) + unsafe.getFloat(sourceAddress + offset) * factor);
+        }
+      }
+    }
+  }
+
   public synchronized void scale(float factor) {
     checkRange(0, arrayLen);
     for (int i = 0; i < arrayLen; i++) {

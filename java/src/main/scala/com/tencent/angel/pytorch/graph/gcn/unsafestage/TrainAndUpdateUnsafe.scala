@@ -82,16 +82,11 @@ class TrainAndUpdateUnsafe(ctx: UnsafePipelineContext)
     task.params.put(JNIParams.WEIGHTS_PULL_VERSION, java.lang.Integer.valueOf(weightsPullVersion))
 
 
-    // [WEIGHTS-DEBUG] cross-check PS weights length, unsafe struct[1] and
     // libtorch's expected param count BEFORE we hit JNI; the C++ assert in
-    // model.cc:set_gcn_parameters has no Java-visible context if it fires.
-    // Disabled: this checker borrows a TorchModel from the per-executor
-    // pool to read `getParametersTotalSize`. Combined with the outer borrow
-    // already held by the train stage, it doubles the pool occupancy on
-    // every batch and, on any failure path that skips the matching
-    // `TorchModel.put`, eventually trips
+    // No weight-size pre-check here on purpose: reading `getParametersTotalSize` needs a
+    // TorchModel borrow, and the train stage already holds one, so the check would double the
+    // pool occupancy on every batch and eventually trip
     // "The size of torch model exceeds the cores".
-    // WeightsSizeChecker.check("TrainAndUpdateUnsafe", weights.length, weights.length)
 
     val intValue = task.gnnUnsafeParams.getOrCreateIntValue(SAMPLE_NUM, task.batchIdx.length)
     task.params.put(SAMPLE_NUM, new Integer(task.batchIdx.length))
@@ -111,13 +106,10 @@ class TrainAndUpdateUnsafe(ctx: UnsafePipelineContext)
       task.loss = task.partition.trainUnsafe(task.params, torch)
       task.trainCostMs = System.currentTimeMillis() - trainStartMs
 
-      // Loss accounting (only on a successful forward+backward pass).
-      if (task.loss != 0.0 && task.samplerContext != null) {
-        val sampleNum = task.batchIdx.length.toLong
-        task.samplerContext.lossSum.addAndGet(task.loss * sampleNum)
-        task.samplerContext.samplerSum.addAndGet(sampleNum)
-        task.samplerContext.stepCounter.incrementAndGet()
-        task.samplerContext.trainSuccessBatchCounter.incrementAndGet()
+      // Loss accounting (only on a successful forward+backward pass). The branch is decided by
+      // the call returning at all, not by the loss value: a genuine 0.0 loss is still a step.
+      if (task.samplerContext != null) {
+        task.samplerContext.recordTrainSuccess(task.loss, task.batchIdx.length.toLong)
       }
 
       val updateStartMs = System.currentTimeMillis()

@@ -318,24 +318,16 @@ private[gcn] object GraphUnsafeBatch {
         val spec = group.head.sparse
         val count = group.map(_.sparse.coefficients.count(_ != 0f)).sum
         if (count > 0) {
-          val ids = new Array[Int](count)
+          group.foreach { input =>
+            require(input.sparse.dim == spec.dim, "Sparse gradient dimension changed within a batch")
+          }
+          // The PS applies one optimizer step per column id, so inputs that mention the same
+          // feature id must be summed here instead of being concatenated into two rows.
           val grads = UnsafePSBatch.current().floats("graph_combined_" + groupIndex,
             Math.multiplyExact(count, spec.dim))
-          var dst = 0
-          group.foreach { input =>
-            val source = input.sparse
-            require(source.dim == spec.dim, "Sparse gradient dimension changed within a batch")
-            var src = 0
-            while (src < source.ids.length) {
-              val coefficient = source.coefficients(src)
-              if (coefficient != 0f) {
-                ids(dst) = source.ids(src)
-                grads.copyScaledRowFrom(input.buffer, src * spec.dim, dst * spec.dim, spec.dim, coefficient)
-                dst += 1
-              }
-              src += 1
-            }
-          }
+          val ids = FeatureCompat.mergeSparseGradients(
+            group.map(input => (input.sparse.ids, input.sparse.coefficients, input.buffer)),
+            spec.dim, grads)
           spec.model match {
             case s: SparseBiSAGEPSModel => s.updateEmbeddingUnsafe(ids, grads, spec.graphType, optim)
             case s: SparseGNNPSModel => s.updateEmbeddingUnsafe(ids, grads, optim)
